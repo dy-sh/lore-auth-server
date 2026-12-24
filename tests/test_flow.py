@@ -18,7 +18,9 @@ from lore_auth_server.proto import auth_api_pb2 as pb
 from lore_auth_server.proto import auth_api_pb2_grpc as pb_grpc
 from lore_auth_server.proto import rebac_api_pb2 as rebac_pb
 from lore_auth_server.proto import rebac_api_pb2_grpc as rebac_grpc
-from lore_auth_server.service import Authority, RebacApi, UrcAuthApi
+from lore_auth_server.proto import user_api_pb2 as user_pb
+from lore_auth_server.proto import user_api_pb2_grpc as user_grpc
+from lore_auth_server.service import Authority, add_services
 from lore_auth_server.store import Store
 from lore_auth_server.tokens import TokenIssuer
 from lore_auth_server.web import start_web_server
@@ -60,14 +62,15 @@ class FlowTest(unittest.TestCase):
 
         authority = Authority(cls.config, cls.store, TokenIssuer(cls.config))
         cls.server = grpc.server(futures.ThreadPoolExecutor(max_workers=4))
-        pb_grpc.add_UrcAuthApiServicer_to_server(UrcAuthApi(authority), cls.server)
-        rebac_grpc.add_RebacApiServicer_to_server(RebacApi(authority), cls.server)
+        add_services(authority, cls.server)
         cls.server.add_insecure_port(cls.config.grpc_listen)
         cls.server.start()
         cls.web = start_web_server(authority)
         channel = grpc.insecure_channel(cls.config.grpc_listen)
         cls.auth = pb_grpc.UrcAuthApiStub(channel)
         cls.rebac = rebac_grpc.RebacApiStub(channel)
+        cls.registry = user_grpc.RepositoryRegistryServiceStub(channel)
+        cls.users = user_grpc.UserServiceStub(channel)
 
     @classmethod
     def tearDownClass(cls):
@@ -182,6 +185,63 @@ class FlowTest(unittest.TestCase):
         listed = self.auth.LookupUserPermissions(pb.LookupUserPermissionsRequest(), metadata=bearer(admin.user_token))
         self.assertEqual({p.resource_id for p in listed.resource_permission}, {REPO_A, REPO_B, REPO_NEW})
         self.rebac.DeleteResource(rebac_pb.DeleteResourceRequest(resource_id=REPO_NEW), metadata=bearer(admin.user_token))
+
+    def refused(self, call, request, token, code):
+        with self.assertRaises(grpc.RpcError) as e:
+            result = call(request, metadata=bearer(token.user_token))
+            if hasattr(result, "__next__"):
+                list(result)
+        self.assertEqual(e.exception.code(), code)
+
+    def test_repository_registry(self):
+        alice = self.browser_login("alice", "alice-password")
+        root = self.browser_login("root", "root-password")
+        if self.store.get_user("mallory") is None:
+            self.store.add_user("mallory", "mallory-password")
+        mallory = self.browser_login("mallory", "mallory-password")
+        r, code, rid = self.registry, grpc.StatusCode, bytes.fromhex("d" * 32)
+        register = user_pb.RepositoryRegisterRequest(id=rid, name="tools")
+        r.RepositoryRegister(register, metadata=bearer(alice.user_token))
+        r.RepositoryRegister(register, metadata=bearer(alice.user_token))  # a retried create
+        self.refused(r.RepositoryRegister, register, mallory, code.PERMISSION_DENIED)
+        other = user_pb.RepositoryRegisterRequest(id=rid, name="other")
+        self.refused(r.RepositoryRegister, other, alice, code.ALREADY_EXISTS)
+        listed = {x.id: list(x.permission) for x in r.RepositoryList(user_pb.RepositoryListRequest(), metadata=bearer(alice.user_token))}
+        self.assertEqual(listed[rid], ["read", "write"])
+        self.assertNotIn(bytes.fromhex("b" * 32), listed)
+        self.assertEqual(list(r.RepositoryList(user_pb.RepositoryListRequest(), metadata=bearer(mallory.user_token))), [])
+
+        rename = user_pb.RepositoryRenameRequest
+        self.store.grant("mallory", "urc-" + "d" * 32)
+        self.refused(r.RepositoryRename, rename(id=rid, name="mine"), mallory, code.PERMISSION_DENIED)
+        self.refused(r.RepositoryRename, rename(id=rid, name="game"), alice, code.ALREADY_EXISTS)
+        self.refused(r.RepositoryRename, rename(id=rid, name=""), alice, code.INVALID_ARGUMENT)
+        self.refused(r.RepositoryRename, rename(id=b"short", name="x"), alice, code.INVALID_ARGUMENT)
+        self.refused(r.RepositoryRename, rename(id=bytes(16), name="x"), root, code.NOT_FOUND)
+        r.RepositoryRename(rename(id=rid, name="toolbox"), metadata=bearer(alice.user_token))
+        r.RepositoryRename(rename(id=rid, name="toolbox"), metadata=bearer(alice.user_token))  # repeated
+        r.RepositoryRename(rename(id=rid, name="toolkit"), metadata=bearer(root.user_token))
+        renamed = self.store.get_repository("urc-" + "d" * 32)
+        self.assertEqual((renamed.name, renamed.creator), ("toolkit", "alice"))
+        self.assertEqual(self.store.grants_of("mallory"), ["urc-" + "d" * 32])
+
+        unregister = user_pb.RepositoryUnregisterRequest(id=rid)
+        self.refused(r.RepositoryUnregister, unregister, mallory, code.PERMISSION_DENIED)
+        r.RepositoryUnregister(unregister, metadata=bearer(alice.user_token))
+        self.assertIsNone(self.store.get_repository("urc-" + "d" * 32))
+        with self.assertRaises(grpc.RpcError) as e:
+            r.RepositoryRename(rename(id=rid, name="x"))
+        self.assertEqual(e.exception.code(), code.UNAUTHENTICATED)
+
+    def test_user_directory(self):
+        meta = bearer(self.browser_login("alice", "alice-password").user_token)
+        got = self.users.UserGet(user_pb.UserGetRequest(id=["root", "nobody"]), metadata=meta)
+        self.assertEqual([(u.id, u.username) for u in got.user], [("root", "root")])
+        for query, expected in (({"username": "alice"}, ["alice"]), ({"display_name": "root"}, ["root"]), ({"username": "x"}, [])):
+            found = self.users.UserFind(user_pb.UserFindRequest(**query), metadata=meta)
+            self.assertEqual([u.id for u in found.user], expected)
+        with self.assertRaises(grpc.RpcError):
+            self.users.UserGet(user_pb.UserGetRequest(id=["root"]))
 
     def test_api_key_login(self):
         key = self.store.create_api_key("alice", "ci")

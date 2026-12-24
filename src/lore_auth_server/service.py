@@ -1,4 +1,4 @@
-"""gRPC implementation of the Lore auth protocol (epic_urc.UrcAuthApi and ucs.auth.RebacApi)."""
+"""gRPC implementation of the Lore auth protocol: epic_urc.UrcAuthApi, ucs.auth.RebacApi and lore.user.v1."""
 
 from __future__ import annotations
 
@@ -15,7 +15,9 @@ from .proto import auth_api_pb2 as pb
 from .proto import auth_api_pb2_grpc as pb_grpc
 from .proto import rebac_api_pb2 as rebac_pb
 from .proto import rebac_api_pb2_grpc as rebac_grpc
-from .store import ALL_REPOSITORIES, WRITE, Store, User
+from .proto import user_api_pb2 as user_pb
+from .proto import user_api_pb2_grpc as user_grpc
+from .store import ALL_REPOSITORIES, WRITE, ConflictError, Store, User
 from .tokens import TokenError, TokenIssuer
 
 log = logging.getLogger(__name__)
@@ -262,28 +264,121 @@ class UrcAuthApi(pb_grpc.UrcAuthApiServicer):
         return pb.GetProviderUserIdResponse(user_id=request.user_id, provider_user_id=request.user_id)
 
 
-class RebacApi(rebac_grpc.RebacApiServicer):
-    """loreserver registers repositories here when they are created or deleted."""
+class Registry:
+    """The repositories loreserver reports, shared by both protocols it may report them with."""
 
     def __init__(self, authority: Authority):
         self.a = authority
 
-    def CreateResource(self, request, context):
-        user = self.a.user_from_context(context)
-        existing = self.a.store.get_repository(request.resource_id)
-        if existing:
-            context.abort(grpc.StatusCode.ALREADY_EXISTS, "repository already registered")
+    def _create(self, user: User, resource_id: str, name: str, context) -> None:
         if self.a.config.repository_create == "admins" and not user.is_admin:
             context.abort(grpc.StatusCode.PERMISSION_DENIED, "only administrators may create repositories")
-        self.a.store.add_repository(request.resource_id, request.resource_name, creator=user.name)
-        log.info("user %s created repository %s (%s)", user.name, request.resource_name, request.resource_id)
+        self.a.store.add_repository(resource_id, name, creator=user.name)
+        log.info("user %s created repository %s (%s)", user.name, name, resource_id)
+
+    def _delete(self, user: User, resource_id: str, context) -> None:
+        repository = self.a.store.get_repository(resource_id)
+        if not user.is_admin and (repository is None or repository.creator != user.name):
+            context.abort(grpc.StatusCode.PERMISSION_DENIED, "only the creator or an administrator may delete")
+        self.a.store.remove_repository(resource_id)
+        log.info("user %s deleted repository %s", user.name, resource_id)
+
+
+class RebacApi(Registry, rebac_grpc.RebacApiServicer):
+    """loreserver registers repositories here when it is given only `auth_url`."""
+
+    def CreateResource(self, request, context):
+        user = self.a.user_from_context(context)
+        if self.a.store.get_repository(request.resource_id):
+            context.abort(grpc.StatusCode.ALREADY_EXISTS, "repository already registered")
+        self._create(user, request.resource_id, request.resource_name, context)
         return rebac_pb.CreateResourceResponse()
 
     def DeleteResource(self, request, context):
-        user = self.a.user_from_context(context)
-        repository = self.a.store.get_repository(request.resource_id)
-        if not user.is_admin and (repository is None or repository.creator != user.name):
-            context.abort(grpc.StatusCode.PERMISSION_DENIED, "only the creator or an administrator may delete")
-        self.a.store.remove_repository(request.resource_id)
-        log.info("user %s deleted repository %s", user.name, request.resource_id)
+        self._delete(self.a.user_from_context(context), request.resource_id, context)
         return rebac_pb.DeleteResourceResponse()
+
+
+class RepositoryRegistryService(Registry, user_grpc.RepositoryRegistryServiceServicer):
+    """loreserver registers, renames and lists repositories here when it is given `user_url`."""
+
+    @staticmethod
+    def _resource_id(repository_id: bytes, context) -> str:
+        if len(repository_id) != 16:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "a repository ID is 16 bytes")
+        return f"urc-{repository_id.hex()}"
+
+    def RepositoryList(self, request, context):
+        user = self.a.user_from_context(context)
+        for resource_id in self.a.visible_repositories(user):
+            permission = self.a.permissions(user, resource_id)
+            if permission is not None:
+                yield user_pb.RepositoryListResponse(id=bytes.fromhex(resource_id[4:]), permission=permission)
+
+    def RepositoryRegister(self, request, context):
+        user = self.a.user_from_context(context)
+        resource_id = self._resource_id(request.id, context)
+        existing = self.a.store.get_repository(resource_id)
+        if existing is None:
+            self._create(user, resource_id, request.name, context)
+        elif existing.name != request.name:
+            context.abort(grpc.StatusCode.ALREADY_EXISTS, "repository registered under another name")
+        elif self.a.permissions(user, resource_id) is None:
+            context.abort(grpc.StatusCode.PERMISSION_DENIED, "no access to this repository")
+        return user_pb.RepositoryRegisterResponse()
+
+    def RepositoryUnregister(self, request, context):
+        user = self.a.user_from_context(context)
+        self._delete(user, self._resource_id(request.id, context), context)
+        return user_pb.RepositoryUnregisterResponse()
+
+    def RepositoryRename(self, request, context):
+        user = self.a.user_from_context(context)
+        resource_id = self._resource_id(request.id, context)
+        repository = self.a.store.get_repository(resource_id)
+        if not user.is_admin and (repository is None or repository.creator != user.name):
+            context.abort(grpc.StatusCode.PERMISSION_DENIED, "only the creator or an administrator may rename")
+        if repository is None:
+            context.abort(grpc.StatusCode.NOT_FOUND, "unknown repository")
+        if not request.name:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "a repository name is required")
+        try:
+            self.a.store.rename_repository(resource_id, request.name)
+        except ConflictError as e:
+            context.abort(grpc.StatusCode.ALREADY_EXISTS, str(e))
+        if repository.name != request.name:
+            log.info("user %s renamed repository %s to %s (%s)", user.name, repository.name, request.name, resource_id)
+        return user_pb.RepositoryRenameResponse()
+
+
+class UserService(user_grpc.UserServiceServicer):
+    """The user directory of clients: they ask it instead of UrcAuthApi once the server advertises `user_url`."""
+
+    def __init__(self, authority: Authority):
+        self.a = authority
+
+    @staticmethod
+    def _message(user: User) -> user_pb.User:
+        return user_pb.User(id=user.name, display_name=user.display_name, username=user.name)
+
+    def UserGet(self, request, context):
+        self.a.user_from_context(context)
+        found = [self.a.store.get_user(user_id) for user_id in request.id]
+        return user_pb.UserGetResponse(user=[self._message(u) for u in found if u])
+
+    def UserFind(self, request, context):
+        self.a.user_from_context(context)
+        if request.WhichOneof("query") == "username":
+            user = self.a.store.get_user(request.username)
+            found = [user] if user else []
+        else:
+            found = [u for u in self.a.store.list_users() if u.display_name == request.display_name]
+        return user_pb.UserFindResponse(user=[self._message(u) for u in found])
+
+
+def add_services(authority: Authority, server: grpc.Server) -> None:
+    """Everything a Lore server or client may ask this service, on one listener."""
+    pb_grpc.add_UrcAuthApiServicer_to_server(UrcAuthApi(authority), server)
+    rebac_grpc.add_RebacApiServicer_to_server(RebacApi(authority), server)
+    user_grpc.add_UserServiceServicer_to_server(UserService(authority), server)
+    user_grpc.add_RepositoryRegistryServiceServicer_to_server(RepositoryRegistryService(authority), server)

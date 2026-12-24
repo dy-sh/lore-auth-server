@@ -267,6 +267,20 @@ class Store:
             (resource_id, name, creator, int(time.time())),
         )
 
+    def rename_repository(self, resource_id: str, name: str) -> None:
+        """Records a new name. Grants are kept by ID, so they stay as they are."""
+        with self._lock:
+            # One statement: two renames to the same name cannot both pass the check.
+            renamed = self._db.execute(
+                "UPDATE repositories SET name = ?1 WHERE resource_id = ?2 "
+                "AND NOT EXISTS (SELECT 1 FROM repositories WHERE name = ?1 AND resource_id <> ?2)",
+                (name, resource_id),
+            ).rowcount
+        if not renamed:
+            if self.get_repository(resource_id) is None:
+                raise NotFoundError(f"unknown repository: {resource_id}")
+            raise ConflictError(f"another repository is named {name}")
+
     def remove_repository(self, resource_id: str) -> None:
         self._execute("DELETE FROM repositories WHERE resource_id = ?", (resource_id,))
         self._execute("DELETE FROM grants WHERE resource_id = ?", (resource_id,))

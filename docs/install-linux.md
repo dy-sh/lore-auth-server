@@ -159,7 +159,11 @@ endpoint = "file:///var/lib/lore-auth-server/jwks.json"
 
 [environment.endpoint]
 auth_url = "https://lore.example.com:41342"
+# Lets repositories be renamed (loreserver 0.15 or later).
+user_url = "https://lore.example.com:41342"
 ```
+
+`user_url` is the same address: with it loreserver reports repositories through `lore.user.v1.RepositoryRegistryService`, which can rename them, instead of `RebacApi`, which cannot. Clients then also look up user names there. Upgrade lore-auth-server before adding it: an older version does not answer these calls, and creating and listing repositories would fail.
 
 Do not set `resource_claim` in `[server.auth]`: together with `auth_url` loreserver refuses to start.
 

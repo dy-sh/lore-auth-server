@@ -1,5 +1,6 @@
 auth_api.proto and rebac_api.proto are copied unchanged from Lore
-(https://github.com/EpicGames/lore, lore-proto/proto, tag v0.10.0).
+(https://github.com/EpicGames/lore, lore-proto/proto, tag v0.10.0); user_api.proto is
+lore/user/v1/user.proto of tag v0.16.0.
 The *_pb2.py and *_pb2_grpc.py files are generated from them with grpcio-tools.
 
 Lore license:

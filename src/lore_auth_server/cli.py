@@ -17,8 +17,7 @@ import grpc
 
 from . import __version__
 from .config import DEFAULT_CONFIG_PATH, Config, load_config
-from .proto import auth_api_pb2_grpc, rebac_api_pb2_grpc
-from .service import Authority, RebacApi, UrcAuthApi
+from .service import Authority, add_services
 from .store import MIN_PASSWORD_LENGTH, Store
 from .tokens import TokenIssuer
 from .web import start_web_server
@@ -41,8 +40,7 @@ def serve(config: Config) -> None:
     os.chmod(jwks, 0o644)
 
     server = grpc.server(futures.ThreadPoolExecutor(max_workers=16))
-    auth_api_pb2_grpc.add_UrcAuthApiServicer_to_server(UrcAuthApi(authority), server)
-    rebac_api_pb2_grpc.add_RebacApiServicer_to_server(RebacApi(authority), server)
+    add_services(authority, server)
     if config.tls_cert:
         credentials = grpc.ssl_server_credentials(
             [(Path(config.tls_key).read_bytes(), Path(config.tls_cert).read_bytes())]
@@ -89,6 +87,8 @@ endpoint = "file://{_jwks_path(config).as_posix()}"
 
 [environment.endpoint]
 auth_url = "{config.public_grpc_url}"
+# Lets repositories be renamed (loreserver 0.15 or later).
+user_url = "{config.public_grpc_url}"
 """
 
 

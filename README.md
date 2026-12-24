@@ -4,7 +4,7 @@ A small, self-hosted **username/password sign-in service for [Lore](https://gith
 
 Lore Server has no user accounts of its own. It verifies JWTs and delegates sign-in and permission checks to an external auth service through the `UrcAuthApi` gRPC protocol. Epic does not ship that service, so a self-hosted Lore server is either open to everyone or needs custom token tooling that GUI clients cannot use.
 
-`lore-auth-server` implements that protocol in one Python process:
+`lore-auth-server` implements that protocol, and `lore.user.v1` that newer Lore servers use to register, rename and list repositories, in one Python process:
 
 - **Browser sign-in.** `lore auth login` (and GUI clients built on the Lore client library, such as Anchorpoint for Lore) opens a login page, the user enters a username and password, and the client continues on its own.
 - **Per-repository access.** Grant users access to specific repositories or to all of them. Repository creators get access to their own repositories automatically.
@@ -86,7 +86,8 @@ The gRPC stubs in `src/lore_auth_server/proto` are generated from Lore's protoco
 
 ```bash
 python -m grpc_tools.protoc -I src --python_out=src --grpc_python_out=src \
-  src/lore_auth_server/proto/auth_api.proto src/lore_auth_server/proto/rebac_api.proto
+  src/lore_auth_server/proto/auth_api.proto src/lore_auth_server/proto/rebac_api.proto \
+  src/lore_auth_server/proto/user_api.proto
 ```
 
 ## License
