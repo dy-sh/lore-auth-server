@@ -40,7 +40,7 @@ class VisibilityApiTest(Api):
         # Now bob reads it, and that is all.
         body = self.about(bob)[1]
         self.assertEqual(body["visibility"], {"value": "server", "allowed": []})
-        self.assertFalse(body["can"]["share"] or body["can"]["manage"])
+        self.assertFalse(body["can"]["write"] or body["can"]["share"] or body["can"]["manage"])
         self.assertEqual(self.put(bob, "closed")[0], 403)
         self.assertEqual(self.put(self.alice, "public")[0], 403, "only an administrator")
         self.assertEqual(self.put(self.root, "public")[0], 409, "forbidden by the rule")
@@ -68,7 +68,7 @@ class VisibilityApiTest(Api):
         self.assertTrue(self.call("GET", "/.well-known/lore-admin")[1]["guests"])
         self.assertTrue(self.call("GET", "/api/v1/me", guest)[1]["guest"])
         body = self.about(guest)[1]
-        self.assertEqual(body["can"], {"create": False, "invite": False, "share": False, "unshare": False, "manage": False})
+        self.assertEqual(body["can"], {"create": False, "invite": False, "write": False, "share": False, "unshare": False, "manage": False})
         self.assertEqual(self.about(guest, REPO_B)[0], 403)
         for method, path, sent in (
             ("GET", "/api/v1/users", None), ("GET", f"/api/v1/grants?repository={REPO_A[4:]}", None),

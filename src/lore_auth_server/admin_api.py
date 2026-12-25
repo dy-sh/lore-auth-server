@@ -20,7 +20,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from . import __version__, i18n, links, mail
 from .service import GUEST, Authority
-from .store import ALL_REPOSITORIES, RULES, VISIBILITIES, ApiKey, ConflictError, Link, NotFoundError, Repository, User, api_key_id, server_url
+from .store import ALL_REPOSITORIES, RULES, VISIBILITIES, WRITE, ApiKey, ConflictError, Link, NotFoundError, Repository, User, api_key_id, server_url
 from .tokens import TokenError, TokenExpired
 from .update import update_command
 
@@ -708,6 +708,7 @@ class AdminApi:
             self._require_access(call, resource_id)
             repository = self._repository(resource_id)
             can["invite"] = self.a.may_invite(user, repository)
+            can["write"] = WRITE in (self.a.permissions(user, resource_id) or [])
             can["share"] = self.a.may_share(user, repository)
             can["unshare"] = self.a.may_manage(user, repository, "repositoryShare")
             can["manage"] = self.a.may_manage(user, repository, "repositoryManage")

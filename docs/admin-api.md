@@ -601,7 +601,7 @@ Available to every signed-in user, so that a client doesn't offer what will be r
 {
   "rules": { "repositoryCreate": "everyone", "repositoryShare": "creator", "repositoryManage": "creator" },
   "hidden": ["repositoryManage"],
-  "can": { "create": true, "share": true, "unshare": true, "manage": true }
+  "can": { "create": true, "write": true, "share": true, "unshare": true, "manage": true }
 }
 ```
 
@@ -609,7 +609,7 @@ Available to every signed-in user, so that a client doesn't offer what will be r
 |---|---|
 | `rules` | the rules with their values; a hidden rule is there only for administrators |
 | `hidden` | only for administrators: the rules users are not told about |
-| `can` | what the caller may do, whether or not they see the rule: `create` repositories, `invite` new people (with `repository`: to it) and, with `repository`, `share` it (give access), `unshare` it (take access away or narrow it) and `manage` it (rename and delete) |
+| `can` | what the caller may do, whether or not they see the rule: `create` repositories, `invite` new people (with `repository`: to it) and, with `repository`, `write` to it (push, lock, change branches), `share` it (give access), `unshare` it (take access away or narrow it) and `manage` it (rename and delete) |
 
 `hidden`, `can` and the `repository` parameter come with the feature `rule-visibility`. A client decides by `can` where it is present, and MUST NOT guess the value of a rule it wasn't given.
 

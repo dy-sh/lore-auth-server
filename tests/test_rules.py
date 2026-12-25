@@ -63,13 +63,15 @@ class RulesApiTest(Api):
         self.store.grant("bob", REPO_A)
         bob, path = self.token("bob"), f"/api/v1/rules?repository={REPO_A[4:]}"
         can = lambda token: self.call("GET", path, token)[1]["can"]
-        self.assertEqual(can(bob), {"create": True, "invite": False, "share": False, "unshare": False, "manage": False})
+        self.assertEqual(can(bob), {"create": True, "invite": False, "write": True, "share": False, "unshare": False, "manage": False})
         self.store.set_rules({"repositoryShare": "members", "repositoryCreate": "admins"})
-        self.assertEqual(can(bob), {"create": False, "invite": False, "share": True, "unshare": False, "manage": False})
-        self.assertEqual(can(self.alice), {"create": False, "invite": False, "share": True, "unshare": True, "manage": True})
+        self.assertEqual(can(bob), {"create": False, "invite": False, "write": True, "share": True, "unshare": False, "manage": False})
+        self.assertEqual(can(self.alice), {"create": False, "invite": False, "write": True, "share": True, "unshare": True, "manage": True})
         self.store.set_rules({"repositoryShare": "admins", "repositoryManage": "admins"})
-        self.assertEqual(can(self.alice), {"create": False, "invite": False, "share": False, "unshare": False, "manage": False})
+        self.assertEqual(can(self.alice), {"create": False, "invite": False, "write": True, "share": False, "unshare": False, "manage": False})
         self.assertEqual(set(can(self.root).values()), {True})
+        self.store.grant("bob", REPO_A, access="read")
+        self.assertFalse(can(bob)["write"])
         self.store.revoke("bob", REPO_A)
         self.assertEqual(self.call("GET", path, bob)[0], 403)
 
