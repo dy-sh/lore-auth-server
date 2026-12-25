@@ -76,7 +76,7 @@ Stop-ScheduledTask lore-auth-server
 Copy-Item data "data-before-update" -Recurse
 Rename-Item venv venv-old
 py -m venv venv
-venv\Scripts\pip install https://github.com/dy-sh/lore-auth-server/archive/refs/tags/v0.2.1.tar.gz
+venv\Scripts\pip install https://github.com/dy-sh/lore-auth-server/archive/refs/tags/v0.3.0.tar.gz
 Start-ScheduledTask lore-auth-server
 curl.exe https://lore.example.com:41343/health      # ok
 ```

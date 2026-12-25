@@ -707,7 +707,7 @@ A one-time link with which the user sets a new password; for administrators. The
 The software behind the API, for its administrators.
 
 ```json
-{ "name": "lore-auth-server", "version": "0.2.0", "updateCommand": "sudo /opt/lore-auth-server/venv/bin/lore-auth-server update" }
+{ "name": "lore-auth-server", "version": "0.3.0", "updateCommand": "sudo /opt/lore-auth-server/venv/bin/lore-auth-server update" }
 ```
 
 `updateCommand` is what an administrator runs on the server to update it, or `null`. A client MAY show it as text to copy. It MUST NOT run it.

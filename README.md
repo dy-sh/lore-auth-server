@@ -10,12 +10,13 @@ Lore Server has no user accounts of its own. It verifies JWTs and delegates sign
 - **Per-repository access.** Grant users access to specific repositories or to all of them. Repository creators get access to their own repositories automatically.
 - **Administrators.** Admins can access, delete and manage every repository.
 - **Invitations.** A one-time link lets a new person choose their own user name and password, and replaces a forgotten password. The service can mail it, or you send it in a messenger.
+- **Open repositories (off by default).** An administrator can open a repository to anyone, read only and without an account; everything else stays closed.
 - **API keys** for scripts and CI: `lore auth login --token-type api-key --token <key>`.
-- **Remote administration (optional).** An HTTPS JSON [admin API](docs/admin-api.md) lets GUI clients manage users, access and API keys. Only administrators can use it.
+- **Remote administration (optional).** An HTTPS JSON [admin API](docs/admin-api.md) lets GUI clients manage users, access and API keys. Users get only what the [rules](docs/users-and-access.md#rules) let them do.
 - **Works with `lore://` (QUIC).** Clients get proper access tokens, so the fast QUIC transport keeps working.
 - **One file of state.** Users, grants and keys live in SQLite. Passwords are hashed with scrypt.
 
-Tested with loreserver 0.10.0 to 0.14.0, the Lore CLI 0.10.0 to 0.14.0, and Anchorpoint for Lore (which bundles CLI 0.10.1).
+Tested with loreserver 0.10.0 to 0.16.0, the Lore CLI 0.10.0 to 0.16.0, and Anchorpoint for Lore (which bundles CLI 0.10.1).
 
 ## How it works
 
@@ -60,7 +61,7 @@ The service signs tokens with its own RSA key and writes the public key to `jwks
 GUI clients can manage users, grants, API keys and the list of Lore servers remotely through an HTTPS JSON API. It is served on the login page listener (port 41343 by default), so it needs no extra port. The protocol is open and specified in [docs/admin-api.md](docs/admin-api.md), so other auth services for Lore can implement it too.
 
 - **Discovery.** Clients look for `GET /.well-known/lore-admin` on the login page's address. A client that gets no valid answer there hides its administration features.
-- **Sign-in.** Requests carry the user token the client got when the user signed in (`Authorization: Bearer <token>`). Only administrators can use the API. Any signed-in user can call `GET /api/v1/me` to find out whether they are one, and `GET /api/v1/servers` to find every Lore server.
+- **Sign-in.** Requests carry the user token the client got when the user signed in (`Authorization: Bearer <token>`). Most of the API is for administrators. Users can invite people, give access and manage their repositories as far as the [rules](docs/users-and-access.md#rules) let them. Any signed-in user can call `GET /api/v1/me` to find out whether they are one, and `GET /api/v1/servers` to find every Lore server.
 - **Same rules as the command line.** The endpoints use the same operations and checks as the `lore-auth` commands. In addition, administrators can't revoke their own administrator rights, or disable or delete their own account, through the API.
 - **Audit.** Every change is logged with the administrator's name and address. Passwords, tokens and keys are never logged.
 
@@ -68,7 +69,7 @@ The API is **on by default**. To turn it off, set `admin_api = false` under `[se
 
 ```bash
 curl -s https://lore.example.com:41343/.well-known/lore-admin
-# {"protocol": "lore-admin", "version": 1, "base": "/api/v1", "features": ["users", "grants", "grant-access", "repositories", "api-keys", "servers", "password-change", "admin-visibility", "rules", "server-info"]}
+# {"protocol": "lore-admin", "version": 1, "base": "/api/v1", "features": ["users", "grants", "grant-access", "repositories", "api-keys", "servers", "password-change", "admin-visibility", "rules", "rule-visibility", "server-info", "invitations", "password-links", "email", "visibility"], "guests": false}
 ```
 
 ## Limitations
