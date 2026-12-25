@@ -19,8 +19,8 @@ from typing import Any, BinaryIO, Protocol
 from urllib.parse import parse_qs, unquote, urlparse
 
 from . import __version__, i18n, links, mail
-from .service import Authority
-from .store import ALL_REPOSITORIES, RULES, ApiKey, ConflictError, Link, NotFoundError, Repository, User, api_key_id, server_url
+from .service import GUEST, Authority
+from .store import ALL_REPOSITORIES, RULES, VISIBILITIES, ApiKey, ConflictError, Link, NotFoundError, Repository, User, api_key_id, server_url
 from .tokens import TokenError, TokenExpired
 from .update import update_command
 
@@ -31,7 +31,7 @@ VERSION = 1
 DISCOVERY_PATH = "/.well-known/lore-admin"
 BASE = "/api/v1"
 FEATURES = ["users", "grants", "grant-access", "repositories", "api-keys", "servers", "password-change", "admin-visibility",
-            "rules", "rule-visibility", "server-info", "invitations", "password-links", "email"]
+            "rules", "rule-visibility", "server-info", "invitations", "password-links", "email", "visibility"]
 MAX_BODY_BYTES = 8192
 _DRAIN_LIMIT_BYTES = 1 << 20
 MAX_TEXT_LENGTH = 128  # display names and API key labels
@@ -70,6 +70,7 @@ class _Route:
     pattern: tuple[str | None, ...]  # None marks a path parameter
     handler: str
     admin: bool = True
+    guest: bool = False  # also for someone without an account
     body: bool = False
     query: frozenset[str] = frozenset()
 
@@ -82,7 +83,7 @@ def _route(method: str, path: str, handler: str, **options) -> _Route:
 
 
 ROUTES = [
-    _route("GET", "me", "get_me", admin=False),
+    _route("GET", "me", "get_me", admin=False, guest=True),
     _route("PUT", "me/password", "change_own_password", body=True, admin=False),
     _route("GET", "users", "list_users", admin=False),
     _route("POST", "users", "create_user", body=True),
@@ -98,10 +99,11 @@ ROUTES = [
     _route("PUT", "grants", "put_grant", body=True, admin=False),
     _route("DELETE", "grants", "delete_grant", body=True, admin=False),
     _route("GET", "repositories", "list_repositories"),
+    _route("PUT", "repositories/{}/visibility", "set_visibility", body=True, admin=False),
     _route("GET", "api-keys", "list_api_keys", query={"user"}),
     _route("POST", "api-keys", "create_api_key", body=True),
     _route("DELETE", "api-keys/{}", "delete_api_keys"),
-    _route("GET", "rules", "get_rules", query={"repository"}, admin=False),
+    _route("GET", "rules", "get_rules", query={"repository"}, admin=False, guest=True),
     _route("PATCH", "rules", "change_rules", body=True),
     _route("GET", "server", "get_server"),
     _route("GET", "servers", "list_servers", admin=False),
@@ -213,7 +215,8 @@ class AdminApi:
             return Response(500, {"error": {"code": "internal", "message": "internal server error"}})
 
     def discovery(self) -> dict:
-        return {"protocol": PROTOCOL, "version": VERSION, "base": BASE, "features": list(FEATURES)}
+        return {"protocol": PROTOCOL, "version": VERSION, "base": BASE, "features": list(FEATURES),
+                "guests": self.a.guests()}
 
     def _dispatch(self, method: str, target: str, headers: Message, rfile: BinaryIO, address: str) -> Response:
         url = urlparse(target)
@@ -240,6 +243,8 @@ class AdminApi:
         user = self._authenticate(headers.get("Authorization"), address)
         if route.admin and not user.is_admin:
             raise ApiError(403, "forbidden", "administrator rights required")
+        if user is GUEST and not route.guest:
+            raise ApiError(403, "forbidden", "sign in with an account")
         query = self._query(url.query, route.query)
         body = self._parse_body(headers, raw_body)
         params = [s for p, s in zip(route.pattern, segments, strict=True) if p is None]
@@ -277,7 +282,7 @@ class AdminApi:
             raise _unauthenticated("invalid token") from None
         if "resources" in claims:
             raise _unauthenticated("this is a repository access token, use the user token")
-        user = self.store.get_user(str(claims.get("sub", "")))
+        user = self.a.get_user(str(claims.get("sub", "")))
         if user is None:
             raise _unauthenticated("unknown user")
         if user.disabled:
@@ -377,12 +382,10 @@ class AdminApi:
             raise ApiError(403, "forbidden", "you may not take away access this person has")
 
     def _require_access(self, call: _Call, resource_id: str) -> None:
-        """Anyone who can use a repository may see who else can: its creator, and users with a grant to it or to every repository."""
+        """Anyone who can use a repository may see who else can."""
         if call.user.is_admin:
             return
-        repository = self._repository(resource_id)
-        mine = self.store.grants_of(call.user.name)
-        if repository is None or (repository.creator != call.user.name and resource_id not in mine and ALL_REPOSITORIES not in mine):
+        if self._repository(resource_id) is None or self.a.permissions(call.user, resource_id) is None:
             raise ApiError(403, "forbidden", "you have no access to this repository")
 
     def _repository_names(self) -> dict[str, str]:
@@ -392,7 +395,8 @@ class AdminApi:
 
     def get_me(self, call: _Call) -> Response:
         user = call.user
-        return Response(200, {"name": user.name, "displayName": user.display_name, "admin": user.is_admin, "email": user.email})
+        return Response(200, {"name": user.name, "displayName": user.display_name, "admin": user.is_admin, "email": user.email,
+                              "guest": user is GUEST})
 
     def list_users(self, call: _Call) -> Response:
         users = self.store.list_users()
@@ -664,10 +668,32 @@ class AdminApi:
 
     def list_repositories(self, call: _Call) -> Response:
         repositories = [
-            {"id": _repository_id(r.resource_id), "name": r.name, "creator": r.creator or None}
+            {"id": _repository_id(r.resource_id), "name": r.name, "creator": r.creator or None, "visibility": r.visibility}
             for r in self.store.list_repositories()
         ]
         return Response(200, {"repositories": repositories})
+
+    def set_visibility(self, call: _Call) -> Response:
+        visibility = _fields(call.body, {"visibility": str})["visibility"]
+        if visibility not in VISIBILITIES:
+            raise _bad_request(f"visibility must be one of: {', '.join(VISIBILITIES)}")
+        resource_id = self.store.resolve_repository(call.params[0])
+        repository = self._repository(resource_id)
+        if repository is None and call.user.is_admin:
+            raise NotFoundError(f"unknown repository: {call.params[0]}")
+        allowed = self.a.visibilities(call.user, repository)
+        if visibility not in allowed:
+            if call.user.is_admin:
+                raise ApiError(409, "conflict", "public repositories are forbidden on this server")
+            if allowed:
+                raise ApiError(403, "forbidden", "only an administrator may open a repository to everyone")
+            self._require_own(call, resource_id)
+        self.store.set_visibility(resource_id, visibility)
+        self._audit(call, "made repository %s %s (it was %s)", repository.name, visibility, repository.visibility)
+        return Response(200, self._visibility_json(call.user, self._repository(resource_id)))
+
+    def _visibility_json(self, user: User, repository: Repository | None) -> dict:
+        return {"value": repository.visibility if repository else "closed", "allowed": self.a.visibilities(user, repository)}
 
     def get_rules(self, call: _Call) -> Response:
         repository = call.query.get("repository")
@@ -676,6 +702,7 @@ class AdminApi:
     def _rules_json(self, call: _Call, resource_id: str | None = None) -> dict:
         """The rules the caller may see, and what the caller may do, hidden rules included."""
         rules, hidden, user = self.a.rules(), self.store.hidden_rules(), call.user
+        about = {}
         can = {"create": self.a.may_create(user), "invite": self.a.may_invite(user)}
         if resource_id is not None:
             self._require_access(call, resource_id)
@@ -684,9 +711,10 @@ class AdminApi:
             can["share"] = self.a.may_share(user, repository)
             can["unshare"] = self.a.may_manage(user, repository, "repositoryShare")
             can["manage"] = self.a.may_manage(user, repository, "repositoryManage")
+            about = {"visibility": self._visibility_json(user, repository)}
         if user.is_admin:
-            return {"rules": rules, "hidden": hidden, "can": can}
-        return {"rules": {name: value for name, value in rules.items() if name not in hidden}, "can": can}
+            return {"rules": rules, "hidden": hidden, "can": can, **about}
+        return {"rules": {name: value for name, value in rules.items() if name not in hidden}, "can": can, **about}
 
     def change_rules(self, call: _Call) -> Response:
         before = self.a.rules()

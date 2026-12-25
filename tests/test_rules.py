@@ -9,7 +9,8 @@ from lore_auth_server.store import RULES, Store
 
 from .test_admin_api import REPO_A, AdminApiTest as Api
 
-DEFAULTS = {"repositoryCreate": "everyone", "repositoryShare": "creator", "repositoryManage": "creator", "userInvite": "admins"}
+DEFAULTS = {"repositoryCreate": "everyone", "repositoryShare": "creator", "repositoryManage": "creator", "userInvite": "admins",
+            "publicRepositories": "forbidden"}
 
 
 class RulesApiTest(Api):
@@ -77,7 +78,8 @@ class RulesApiTest(Api):
         status, body = self.call("PATCH", "/api/v1/rules", self.root, change)[:2]
         self.assertEqual((status, body["hidden"]), (200, ["repositoryCreate", "repositoryShare"]))
         body = self.call("GET", "/api/v1/rules", self.alice)[1]
-        self.assertEqual(body, {"rules": {"repositoryManage": "creator", "userInvite": "admins"}, "can": {"create": False, "invite": False}})
+        self.assertEqual(body, {"rules": {"repositoryManage": "creator", "userInvite": "admins", "publicRepositories": "forbidden"},
+                                "can": {"create": False, "invite": False}})
         refused = self.call("PUT", "/api/v1/grants", self.alice, {"user": "bob", "repository": REPO_A[4:]})
         self.assertEqual(refused[0], 403)
         self.assertNotIn("only", refused[1]["error"]["message"])

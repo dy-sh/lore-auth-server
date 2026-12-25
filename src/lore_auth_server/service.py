@@ -17,7 +17,7 @@ from .proto import rebac_api_pb2 as rebac_pb
 from .proto import rebac_api_pb2_grpc as rebac_grpc
 from .proto import user_api_pb2 as user_pb
 from .proto import user_api_pb2_grpc as user_grpc
-from .store import ALL_REPOSITORIES, WRITE, ConflictError, Link, Repository, Store, User
+from .store import ALL_REPOSITORIES, GUEST_NAME, WRITE, ConflictError, Link, Repository, Store, User
 from .tokens import TokenError, TokenIssuer
 
 log = logging.getLogger(__name__)
@@ -26,6 +26,8 @@ log = logging.getLogger(__name__)
 # `write` is needed to push, create branches, lock files and set metadata;
 # `push-protected` to push to a protected branch; the rest unlock privileged operations.
 READ_ACTIONS = ["read"]
+# Someone without an account. Not in the database: there is no password to try and nothing to grant.
+GUEST = User(GUEST_NAME, "Guest", False, False)
 USER_ACTIONS = ["read", "write"]
 ADMIN_ACTIONS = ["read", "write", "push-protected", "admin", "owner", "migrate", "obliterate"]
 
@@ -96,14 +98,43 @@ class Authority:
         """The rules in force; the configuration file gives a rule its value until one is set."""
         return self.store.rules({"repositoryCreate": self.config.repository_create})
 
+    def guests(self) -> bool:
+        """Whether someone without an account is let in: the rule allows it and there is something to
+        read. An account of that name, made before it was kept for guests, keeps them out."""
+        return (self.rules()["publicRepositories"] == "allowed" and self.store.get_user(GUEST_NAME) is None
+                and any(r.visibility == "public" for r in self.store.list_repositories()))
+
+    def get_user(self, name: str) -> User | None:
+        """The user a token names. A guest has no account and is known only while guests are let in."""
+        user = self.store.get_user(name)
+        return GUEST if user is None and name == GUEST_NAME and self.guests() else user
+
+    def opens(self, user: User, repository: Repository | None) -> bool:
+        """Whether `repository` is open for `user` to read without a grant."""
+        if repository is None or repository.visibility == "closed":
+            return False
+        if repository.visibility == "public":
+            return self.rules()["publicRepositories"] == "allowed"
+        return user is not GUEST
+
+    def visibilities(self, user: User, repository: Repository | None) -> list[str]:
+        """What `user` may set the visibility of `repository` to: its creator opens it to the people
+        of the server (as the rule about sharing lets them), only an administrator to everyone."""
+        if not self.may_manage(user, repository, "repositoryShare"):
+            return []
+        public = user.is_admin and self.rules()["publicRepositories"] == "allowed"
+        return ["closed", "server", *(["public"] if public else [])]
+
     def may_create(self, user: User) -> bool:
+        if user is GUEST:
+            return False
         return user.is_admin or self.rules()["repositoryCreate"] == "everyone"
 
     def may_manage(self, user: User, repository: Repository | None, rule: str) -> bool:
         """Whether `user` may do what `rule` is about to `repository`: administrators always, its creator by the rule."""
         if user.is_admin:
             return True
-        return repository is not None and repository.creator == user.name and self.rules()[rule] != "admins"
+        return repository is not None and user is not GUEST and repository.creator == user.name and self.rules()[rule] != "admins"
 
     def may_share(self, user: User, repository: Repository | None) -> bool:
         """Whether `user` may give someone access to `repository`: as `may_manage`, and by the rule
@@ -119,6 +150,8 @@ class Authority:
         repository they may give access to (without `repository`: to some)."""
         if user.is_admin:
             return True
+        if user is GUEST:
+            return False
         if self.rules()["userInvite"] != "everyone":
             return False
         return repository is None or self.may_share(user, repository)
@@ -161,12 +194,13 @@ class Authority:
             return list(ADMIN_ACTIONS)
         # A grant to the repository and one to every repository add up: the wider access wins.
         grants = [g for g in self.store.grant_details(user.name) if g.resource_id in (ALL_REPOSITORIES, resource_id)]
-        creator = False
+        creator, opened = False, False
         if resource_id != ALL_REPOSITORIES:
             repository = self.store.get_repository(resource_id)
-            creator = repository is not None and repository.creator == user.name
+            creator = repository is not None and repository.creator == user.name and user is not GUEST
+            opened = self.opens(user, repository)
         if not grants and not creator:
-            return None
+            return list(READ_ACTIONS) if opened else None
         # The creator of a repository always writes to it.
         writes = creator or any(g.access == WRITE for g in grants)
         if not writes:
@@ -189,9 +223,16 @@ class Authority:
             claims = self.issuer.verify(token)
         except TokenError as e:
             context.abort(grpc.StatusCode.UNAUTHENTICATED, str(e))
-        user = self.store.get_user(claims.get("sub", ""))
+        user = self.get_user(claims.get("sub", ""))
         if user is None or user.disabled:
             context.abort(grpc.StatusCode.UNAUTHENTICATED, "unknown or disabled user")
+        return user
+
+    def member_from_context(self, context: grpc.ServicerContext) -> User:
+        """As `user_from_context`, but not a guest: they see the names in the history, and look nobody up."""
+        user = self.user_from_context(context)
+        if user is GUEST:
+            context.abort(grpc.StatusCode.PERMISSION_DENIED, "sign in with an account")
         return user
 
     def user_token_message(self, user: User) -> pb.UserToken:
@@ -225,9 +266,14 @@ class UrcAuthApi(pb_grpc.UrcAuthApiServicer):
     def RefreshAuthSession(self, request, context):
         context.abort(grpc.StatusCode.UNIMPLEMENTED, "sign in again when the token expires")
 
-    # Non-interactive login: `lore auth login --token-type api-key --token <key>`.
+    # Non-interactive login: `lore auth login --token-type api-key --token <key>`, and without an
+    # account, to read public repositories: `lore auth login --token-type guest --token guest`.
 
     def ExchangeExternalTokenForUserToken(self, request, context):
+        if request.token_type == GUEST_NAME:
+            if not self.a.guests():
+                context.abort(grpc.StatusCode.PERMISSION_DENIED, "this server has no public repositories")
+            return pb.ExchangeExternalTokenForUserTokenResponse(user_token=self.a.user_token_message(GUEST))
         if request.token_type not in ("api-key", "api_key", "apikey"):
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"unsupported token type {request.token_type!r}")
         return pb.ExchangeExternalTokenForUserTokenResponse(user_token=self._user_for_key(request.external_token, context))
@@ -267,7 +313,7 @@ class UrcAuthApi(pb_grpc.UrcAuthApiServicer):
                 claims = self.a.issuer.verify(request.target_user.user_token)
             except TokenError as e:
                 context.abort(grpc.StatusCode.UNAUTHENTICATED, str(e))
-            user = self.a.store.get_user(claims.get("sub", "")) or caller
+            user = self.a.get_user(claims.get("sub", "")) or caller
         allowed, denied = [], []
         for resource_id in request.resource_id:
             actions = self.a.permissions(user, resource_id)
@@ -295,7 +341,7 @@ class UrcAuthApi(pb_grpc.UrcAuthApiServicer):
             claims = self.a.issuer.verify(request.target_user.user_token)
         except TokenError as e:
             context.abort(grpc.StatusCode.UNAUTHENTICATED, str(e))
-        user = self.a.store.get_user(claims.get("sub", ""))
+        user = self.a.get_user(claims.get("sub", ""))
         if user is None:
             context.abort(grpc.StatusCode.NOT_FOUND, "unknown user")
         return pb.VerifyUserResponse(user_info=pb.UserInfo(user_id=user.name, display_name=user.display_name))
@@ -310,7 +356,7 @@ class UrcAuthApi(pb_grpc.UrcAuthApiServicer):
         return pb.GetUserInfoResponse(user_info=infos)
 
     def GetUserId(self, request, context):
-        self.a.user_from_context(context)
+        self.a.member_from_context(context)
         wanted = request.user_display_name
         for user in self.a.store.list_users():
             if wanted in (user.name, user.display_name):
@@ -430,7 +476,7 @@ class UserService(user_grpc.UserServiceServicer):
         return user_pb.UserGetResponse(user=[self._message(u) for u in found if u])
 
     def UserFind(self, request, context):
-        self.a.user_from_context(context)
+        self.a.member_from_context(context)
         if request.WhichOneof("query") == "username":
             user = self.a.store.get_user(request.username)
             found = [user] if user else []

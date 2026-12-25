@@ -18,7 +18,7 @@ import grpc
 from . import __version__, mail
 from .config import DEFAULT_CONFIG_PATH, Config, load_config
 from .service import Authority, add_services
-from .store import MIN_PASSWORD_LENGTH, RULES, NotFoundError, Store
+from .store import MIN_PASSWORD_LENGTH, RULES, VISIBILITIES, NotFoundError, Store
 from .tokens import TokenIssuer
 from .web import start_web_server
 
@@ -143,6 +143,9 @@ def build_parser() -> argparse.ArgumentParser:
     radd = repo.add_parser("add", help="register a repository created before this service was enabled")
     radd.add_argument("id", help="repository ID, as shown by `lore repository list`")
     radd.add_argument("name")
+    rvis = repo.add_parser("visibility", help="who reads a repository without a grant: nobody, everyone signed in, or anyone at all")
+    rvis.add_argument("repository")
+    rvis.add_argument("value", choices=VISIBILITIES)
     rrm = repo.add_parser("remove", help="forget a repository")
     rrm.add_argument("repository")
 
@@ -273,11 +276,17 @@ def _admin_command(args, store: Store, config: Config) -> None:
     elif args.cmd == "repo":
         if args.action == "list":
             for r in store.list_repositories():
-                print(f"{r.name:<30} {r.resource_id[4:]}  creator: {r.creator or '-'}")
+                print(f"{r.name:<30} {r.resource_id[4:]}  creator: {r.creator or '-':<16} {r.visibility}")
         elif args.action == "add":
             resource = store.resolve_repository(args.id)
             store.add_repository(resource, args.name)
             print(f"repository {args.name} registered")
+        elif args.action == "visibility":
+            store.set_visibility(store.resolve_repository(args.repository), args.value)
+            if args.value == "public" and store.rules()["publicRepositories"] != "allowed":
+                print("saved, but closed until you allow it: rules set publicRepositories allowed")
+            else:
+                print("done")
         elif args.action == "remove":
             store.remove_repository(store.resolve_repository(args.repository))
             print("done")

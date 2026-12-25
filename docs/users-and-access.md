@@ -66,6 +66,8 @@ A forgotten password is replaced with a link too: `user password-link`, or from 
 | User with a read-only grant (`--read-only`) | clone and pull only: Lore refuses pushes, new branches, locks and metadata changes |
 | User with a write grant and `--push-protected` | as a write grant, and pushes to protected branches |
 | Creator of a repository | clone, pull, push on that repository |
+| Any signed-in user, for a repository open to the server | clone and pull only |
+| Anyone, for a public repository | clone and pull only, also without an account |
 | Anyone else | nothing; the repository is hidden from `lore repository list` |
 
 ### Rules
@@ -78,6 +80,7 @@ These rules say what people who aren't administrators may do. Administrators may
 | `repositoryShare` | `creator` (default), `members`, `admins` | who gives access to a repository: its creator and administrators; also everyone who may write to it; or administrators only. With `members`, they only add: taking access away, narrowing it and pushes to protected branches stay with the creator and administrators |
 | `repositoryManage` | `creator` (default), `admins` | who deletes and renames a repository |
 | `userInvite` | `everyone`, `admins` (default) | who invites new people. With `everyone`, a user invites only to a repository they may give access to, never as an administrator, and sees only their own invitations |
+| `publicRepositories` | `allowed`, `forbidden` (default) | whether repositories may be public. Forbidding it closes all of them at once; each keeps its setting |
 
 ```bash
 lore-auth rules list
@@ -95,6 +98,26 @@ A rename keeps the id, the grants and every copy; the old address stops working.
 A grant is write access unless it is made with `--read-only` (Lore 0.13 and later tell the two apart). Grants made before access levels existed are write access. Running `grant` again for the same user and repository changes the access. A grant to one repository and the `*` grant add up: the wider access wins.
 
 A protected branch takes pushes only from users with the `push-protected` right: administrators, and users granted `--push-protected` (which needs write access). Everyone else brings changes into it by merging. Only the repository's owner, an administrator or its creator can protect or unprotect a branch (Lore 0.13 and later).
+
+### Open and public repositories
+
+```bash
+lore-auth repo visibility my-game server       # everyone signed in reads it
+lore-auth rules set publicRepositories allowed
+lore-auth repo visibility my-game public       # anyone reads it, without an account
+lore-auth repo visibility my-game closed       # only people with access, as before
+```
+
+Its creator opens a repository to the server, by the rule `repositoryShare`; only an administrator makes one public. Opening never gives more than reading.
+
+Think before making a repository public: anyone who knows the server's address can clone it with its whole history and the names of its authors, and Lore has no limit on how much they download. After closing it, access already given works for up to an hour (`access_token_ttl_minutes`), and what was cloned stays with those who cloned it.
+
+Without an account, a repository is cloned like this:
+
+```bash
+lore auth login --token-type guest --token guest lore://lore.example.com:41337
+lore clone lore://lore.example.com:41337/my-game
+```
 
 ## Using it as a Lore user
 

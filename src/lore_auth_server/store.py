@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS repositories (
     resource_id TEXT PRIMARY KEY,
     name        TEXT NOT NULL,
     creator     TEXT NOT NULL DEFAULT '',
+    visibility  TEXT NOT NULL DEFAULT 'closed',
     created_at  INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS grants (
@@ -89,16 +90,23 @@ CREATE TABLE IF NOT EXISTS links (
 """
 
 # Rules of the service an administrator can change, with their values from the loosest to the
-# strictest; the first one is the default unless RULE_DEFAULTS has another. "creator" means the repository's creator and administrators; "members"
-# also everyone who may write to it.
+# strictest; the first one is the default unless RULE_DEFAULTS has another. "creator" means the
+# repository's creator and administrators; "members" also everyone who may write to it.
 RULES = {
     "repositoryCreate": ("everyone", "admins"),
     "repositoryShare": ("creator", "members", "admins"),
     "repositoryManage": ("creator", "admins"),
     # Who invites new people: "everyone" only to a repository they may give access to.
     "userInvite": ("everyone", "admins"),
+    # Whether a repository may be read without an account. Forbidding it closes every public one at once.
+    "publicRepositories": ("allowed", "forbidden"),
 }
-RULE_DEFAULTS = {"userInvite": "admins"}
+RULE_DEFAULTS = {"userInvite": "admins", "publicRepositories": "forbidden"}
+
+# Who reads a repository without a grant: nobody, every signed-in user, or anyone at all.
+VISIBILITIES = ("closed", "server", "public")
+# The name of those who read public repositories without an account; nobody else may take it.
+GUEST_NAME = "guest"
 
 # scrypt parameters: about 16 MiB of memory per hash.
 _SCRYPT_N, _SCRYPT_R, _SCRYPT_P = 2**14, 8, 1
@@ -204,6 +212,7 @@ class Repository:
     resource_id: str
     name: str
     creator: str
+    visibility: str = "closed"
 
 
 @dataclass
@@ -251,6 +260,8 @@ class Store:
                 self._db.execute("ALTER TABLE users ADD COLUMN visible_to_users INTEGER NOT NULL DEFAULT 0")
             if "email" not in user_columns:
                 self._db.execute("ALTER TABLE users ADD COLUMN email TEXT NOT NULL DEFAULT ''")
+            if "visibility" not in {r[1] for r in self._db.execute("PRAGMA table_info(repositories)").fetchall()}:
+                self._db.execute("ALTER TABLE repositories ADD COLUMN visibility TEXT NOT NULL DEFAULT 'closed'")
 
     def close(self) -> None:
         with self._lock:
@@ -270,6 +281,8 @@ class Store:
         if not USER_NAME_RE.match(name):
             raise ValueError("user name may contain letters, digits and _ . @ - (max 64 chars)")
         _check_password(password)
+        if name.lower() == GUEST_NAME:
+            raise ValueError(f"the name {GUEST_NAME} is kept for those without an account")
         if self.get_user(name):
             raise ConflictError(f"user {name} already exists")
         self._execute(
@@ -357,13 +370,26 @@ class Store:
         self._execute("DELETE FROM repositories WHERE resource_id = ?", (resource_id,))
         self._execute("DELETE FROM grants WHERE resource_id = ?", (resource_id,))
 
+    _REPOSITORY_COLUMNS = "resource_id, name, creator, visibility"
+
+    @staticmethod
+    def _repository(r: sqlite3.Row) -> Repository:
+        # A value set by a newer version is not guessed at: the repository stays closed.
+        visibility = r["visibility"] if r["visibility"] in VISIBILITIES else "closed"
+        return Repository(r["resource_id"], r["name"], r["creator"], visibility)
+
     def get_repository(self, resource_id: str) -> Repository | None:
-        rows = self._query("SELECT resource_id, name, creator FROM repositories WHERE resource_id = ?", (resource_id,))
-        return Repository(rows[0]["resource_id"], rows[0]["name"], rows[0]["creator"]) if rows else None
+        rows = self._query(f"SELECT {self._REPOSITORY_COLUMNS} FROM repositories WHERE resource_id = ?", (resource_id,))
+        return self._repository(rows[0]) if rows else None
 
     def list_repositories(self) -> list[Repository]:
-        rows = self._query("SELECT resource_id, name, creator FROM repositories ORDER BY name")
-        return [Repository(r["resource_id"], r["name"], r["creator"]) for r in rows]
+        return [self._repository(r) for r in self._query(f"SELECT {self._REPOSITORY_COLUMNS} FROM repositories ORDER BY name")]
+
+    def set_visibility(self, resource_id: str, visibility: str) -> None:
+        if visibility not in VISIBILITIES:
+            raise ValueError(f"visibility must be one of: {', '.join(VISIBILITIES)}")
+        if self._execute("UPDATE repositories SET visibility = ? WHERE resource_id = ?", (visibility, resource_id)) == 0:
+            raise NotFoundError("unknown repository")
 
     def resolve_repository(self, name_or_id: str) -> str:
         """Resource ID for a repository name, repository ID or '*'."""

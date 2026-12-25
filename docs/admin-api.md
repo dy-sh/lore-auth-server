@@ -71,7 +71,8 @@ Content-Type: application/json
   "protocol": "lore-admin",
   "version": 1,
   "base": "/api/v1",
-  "features": ["users", "grants", "grant-access", "repositories", "api-keys", "servers"]
+  "features": ["users", "grants", "grant-access", "repositories", "api-keys", "servers", "visibility"],
+  "guests": false
 }
 ```
 
@@ -97,6 +98,7 @@ Content-Type: application/json
 | `invitations` | `GET`, `POST /invitations`, `POST /invitations/{id}/renew`, `DELETE /invitations/{id}`, see [Invitations](#invitations). |
 | `password-links` | `POST /users/{name}/password-link`, see [Password links](#password-links). |
 | `email` | Users carry `email` for administrators, which `POST /users` and `PATCH /users/{name}` set (`""` removes it). |
+| `visibility` | `PUT /repositories/{id}/visibility`; the discovery document has `guests`, `GET /me` has `guest`, see [Open repositories](#open-repositories). |
 | `password-change` | `PUT /me/password`: every user changes their own password. |
 | `admin-visibility` | Users carry `visibleToUsers`, which `PATCH /users/{name}` changes, see [Users](#users). |
 
@@ -585,6 +587,7 @@ What users who aren't administrators may do. Administrators may always do everyt
 | `repositoryShare` | `creator`, `members`, `admins` | who gives access to a repository: its creator and administrators; also every user who may write to it; or administrators only |
 | `repositoryManage` | `creator`, `admins` | who deletes and renames a repository |
 | `userInvite` | `everyone`, `admins` | who invites new people; with `everyone`, users only to a repository they may share |
+| `publicRepositories` | `allowed`, `forbidden` | whether repositories may be open to those without an account; `forbidden` (the default) closes every public one at once and keeps their settings |
 
 With `members`, a user who may write to the repository can add a grant or raise one from `read` to `write`. Removing a grant, narrowing it and `pushProtected` stay with the creator and administrators.
 
@@ -621,6 +624,34 @@ PATCH /api/v1/rules
 ```
 
 `hidden`, when given, replaces the whole list of hidden rules.
+
+### Open repositories
+
+A repository is `closed` (only people with a grant, its creator and administrators), `server` (every signed-in user reads it) or `public` (anyone reads it, also without an account). Opening gives reading only: pushes, branches and locks need a grant.
+
+`GET /repositories` lists `visibility`, and `GET /rules?repository=…` adds
+
+```json
+"visibility": { "value": "server", "allowed": ["closed", "server", "public"] }
+```
+
+where `allowed` lists what the caller may set, empty when they may not change it. `value` stays `public` while the rule `publicRepositories` forbids it; the repository is closed then.
+
+#### PUT /repositories/{id}/visibility
+
+For administrators and, by the rule `repositoryShare`, the repository's creator; only an administrator may set `public`.
+
+```http
+PUT /api/v1/repositories/0198f3c2a1b47c55a0e2d4f6b8c9e012/visibility
+
+{ "visibility": "server" }
+```
+
+Answers like `visibility` above. Errors: `403 forbidden`; `404 not_found`; `409 conflict` for `public` when the rule forbids it.
+
+#### Guests
+
+While the rule allows it and at least one repository is public, the discovery document has `"guests": true` and anyone may get a user token without an account: `ExchangeExternalTokenForUserToken` with the token type `guest` (any token). It names the user `guest`, which no account may take. Of this API a guest may call only `GET /me`, which answers `"guest": true`, and `GET /rules`; the rest is `403 forbidden`.
 
 ### Invitations
 
