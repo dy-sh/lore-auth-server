@@ -42,6 +42,7 @@ from .probe import loopback
 REPOSITORY = "dy-sh/lore-auth-server"
 BACKUPS = Path("/var/backups")
 KEEP_BACKUPS = 5
+BACKUP_RE = re.compile(r"^\d{8}-\d{6}-\d+\.\d+\.\d+$")
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 # People are without the service while the new version starts: longer than this and the old one returns.
 START_TIMEOUT = 30
@@ -296,7 +297,9 @@ class Updater:
         for path in (target, *target.iterdir()):
             os.chown(path, 0, 0)
             path.chmod(0o700 if path.is_dir() else 0o600)
-        for stale in sorted(p for p in folder.iterdir() if p.is_dir())[:-KEEP_BACKUPS]:
+        # Only its own: people keep copies here too.
+        made = [p for p in folder.iterdir() if p.is_dir() and BACKUP_RE.match(p.name)]
+        for stale in sorted(made)[:-KEEP_BACKUPS]:
             shutil.rmtree(stale, ignore_errors=True)
         return target
 
