@@ -9,7 +9,7 @@ An open HTTPS JSON protocol for managing the users and repository access of a Lo
 - [Discovery](#discovery)
 - [Authentication](#authentication)
 - [Errors](#errors)
-- [Endpoints](#endpoints): [me](#get-me), [users](#users), [grants](#grants), [repositories](#repositories), [API keys](#api-keys), [servers](#servers)
+- [Endpoints](#endpoints): [me](#get-me), [users](#users), [grants](#grants), [repositories](#repositories), [API keys](#api-keys), [servers](#servers), [rules](#rules), [server information](#server-information)
 - [Versioning](#versioning)
 - [Security considerations](#security-considerations)
 - [Notes on lore-auth-server](#notes-on-lore-auth-server)
@@ -91,6 +91,8 @@ Content-Type: application/json
 | `repositories` | `GET /repositories` |
 | `api-keys` | `GET /api-keys`, `POST /api-keys`, `DELETE /api-keys/{name}` |
 | `servers` | `GET /servers`, `PUT /servers`, `DELETE /servers` |
+| `rules` | `GET /rules`, `PATCH /rules` |
+| `server-info` | `GET /server` |
 | `password-change` | `PUT /me/password`: every user changes their own password. |
 | `admin-visibility` | Users carry `visibleToUsers`, which `PATCH /users/{name}` changes, see [Users](#users). |
 
@@ -110,7 +112,7 @@ This is the `user_token` from `UrcAuthApi` (`GetAuthSession`, `ExchangeAPIKeyFor
 |---|---|---|---|
 | `401` | `unauthenticated` | No token, a malformed, forged, foreign or expired token, a repository access token, or a user that no longer exists. The response has a `WWW-Authenticate: Bearer` header. | Ask the user to sign in again. |
 | `403` | `user_disabled` | The account is disabled. | Tell the user; signing in again won't help. |
-| `403` | `forbidden` | The user isn't an administrator. Every endpoint requires administrator rights, except `GET /me`, `GET /servers`, `GET /users` and sharing a repository the user created (see [Sharing your own repository](#sharing-your-own-repository)). | Hide the administration features. |
+| `403` | `forbidden` | The user isn't an administrator. Every endpoint requires administrator rights, except `GET /me`, `GET /servers`, `GET /rules`, `GET /users` and sharing a repository the user created (see [Sharing your own repository](#sharing-your-own-repository)). | Hide the administration features. |
 | `429` | `too_many_requests` | Too many failed attempts from this address. The `Retry-After` header gives the wait in seconds. | Wait, then retry. |
 
 The server checks the user's current state on every request. Revoked administrator rights, a disabled account or a deleted user take effect at once, even for tokens issued earlier.
@@ -568,6 +570,48 @@ HTTP/1.1 204 No Content
 ```
 
 Errors: `404 not_found` for a server that isn't listed.
+
+### Rules
+
+What users who aren't administrators may do. Administrators may always do everything.
+
+| Field | Values | Meaning |
+|---|---|---|
+| `repositoryCreate` | `everyone`, `admins` | who creates repositories |
+| `repositoryShare` | `creator`, `admins` | who changes the grants of a repository: its creator and administrators, or administrators only |
+| `repositoryManage` | `creator`, `admins` | who deletes and renames a repository |
+
+Later versions MAY add rules and values. A client MUST ignore a rule it doesn't know, and MUST NOT change a rule whose value it doesn't know.
+
+#### GET /rules
+
+Available to every signed-in user, so that a client doesn't offer what will be refused.
+
+```json
+{ "rules": { "repositoryCreate": "everyone", "repositoryShare": "creator", "repositoryManage": "creator" } }
+```
+
+#### PATCH /rules
+
+Changes the rules given in the body, all of them or none, and returns every rule as `GET /rules` does. An unknown rule or value answers `400 invalid_request`.
+
+```http
+PATCH /api/v1/rules
+
+{ "repositoryShare": "admins" }
+```
+
+### Server information
+
+#### GET /server
+
+The software behind the API, for its administrators.
+
+```json
+{ "name": "lore-auth-server", "version": "0.2.0", "updateCommand": "sudo /opt/lore-auth-server/venv/bin/lore-auth-server update" }
+```
+
+`updateCommand` is what an administrator runs on the server to update it, or `null`. A client MAY show it as text to copy. It MUST NOT run it.
 
 ## Versioning
 

@@ -107,7 +107,7 @@ lore repository list lore://lore.example.com:41337     # lists the repositories
 
 ## Updates, backups and rollback
 
-- Update: `C:\lore-auth-server\venv\Scripts\pip install --upgrade --force-reinstall git+https://github.com/dy-sh/lore-auth-server.git`, then `Stop-ScheduledTask lore-auth-server; Start-ScheduledTask lore-auth-server`.
+- Update: see [updating.md](updating.md#windows). Don't run `pip install --upgrade` over the running service.
 - Back up `C:\lore-auth-server\data` (`auth.db` and `signing-key.pem` together) and keep the copy private.
 - To make the server open again, stop loreserver, put `local.toml.before-auth` back in place of `local.toml` and start it.
 

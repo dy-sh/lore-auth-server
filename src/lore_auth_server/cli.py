@@ -18,7 +18,7 @@ import grpc
 from . import __version__
 from .config import DEFAULT_CONFIG_PATH, Config, load_config
 from .service import Authority, add_services
-from .store import MIN_PASSWORD_LENGTH, Store
+from .store import MIN_PASSWORD_LENGTH, RULES, Store
 from .tokens import TokenIssuer
 from .web import start_web_server
 
@@ -141,6 +141,21 @@ def build_parser() -> argparse.ArgumentParser:
     sadd.add_argument("--label", default="")
     srv.add_parser("remove", help="forget a server").add_argument("url")
 
+    rules = sub.add_parser("rules", help="who may create, share and delete repositories").add_subparsers(dest="action", required=True)
+    rules.add_parser("list", help="list the rules")
+    rset = rules.add_parser("set", help="change a rule")
+    rset.add_argument("name", choices=RULES)
+    rset.add_argument("value")
+
+    for name, help_text in (("update", "update the installed service, checked on a copy of its data first (Linux, as root)"),
+                            ("rollback", "go back to the version before the last update (Linux, as root)")):
+        up = sub.add_parser(name, help=help_text)
+        up.add_argument("--service", default="lore-auth-server", help="systemd service to update")
+        up.add_argument("--check", action="store_true", help="only check on a copy of the data, change nothing")
+        if name == "update":
+            up.add_argument("version", nargs="?", help="version to install (the latest one by default)")
+            up.add_argument("--from", dest="source", help="install this package (a file, folder or URL) instead")
+
     key = sub.add_parser("apikey", help="API keys for scripts and CI").add_subparsers(dest="action", required=True)
     kc = key.add_parser("create", help="create an API key (printed once)")
     kc.add_argument("user")
@@ -153,6 +168,11 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
     logging.basicConfig(level=os.environ.get("LORE_AUTH_LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
+    if args.cmd in ("update", "rollback"):
+        # The service's own unit says which configuration it uses.
+        from .update import run
+
+        raise SystemExit(run(args))
     config = load_config(args.config)
 
     if args.cmd == "serve":
@@ -164,12 +184,12 @@ def main(argv: list[str] | None = None) -> None:
 
     store = Store(config.db_path)
     try:
-        _admin_command(args, store)
+        _admin_command(args, store, config)
     except ValueError as e:
         raise SystemExit(f"error: {e}") from None
 
 
-def _admin_command(args, store: Store) -> None:
+def _admin_command(args, store: Store, config: Config) -> None:
     if args.cmd == "user":
         if args.action == "add":
             store.add_user(args.name, _read_password(args), args.display_name, args.admin)
@@ -229,6 +249,11 @@ def _admin_command(args, store: Store) -> None:
         elif args.action == "remove":
             store.remove_server(args.url)
             print("done")
+    elif args.cmd == "rules":
+        if args.action == "set":
+            store.set_rules({args.name: args.value})
+        for name, value in store.rules({"repositoryCreate": config.repository_create}).items():
+            print(f"{name:<18} {value:<10} (one of: {', '.join(RULES[name])})")
     elif args.cmd == "apikey":
         if args.action == "create":
             print(store.create_api_key(args.user, args.label))

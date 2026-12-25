@@ -28,6 +28,9 @@ class ConflictError(ValueError):
     """The change conflicts with existing data (duplicate user, ambiguous repository name)."""
 
 
+# The schema only ever grows: new tables, new columns with a default. An older version keeps
+# working on a database a newer one has opened, so an update can be undone without restoring
+# the database, which would lose what people did since. `lore-auth-server update` checks this.
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
     name          TEXT PRIMARY KEY,
@@ -56,6 +59,10 @@ CREATE TABLE IF NOT EXISTS servers (
     label      TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS settings (
+    name  TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS api_keys (
     key_hash   TEXT PRIMARY KEY,
     user_name  TEXT NOT NULL REFERENCES users(name) ON DELETE CASCADE,
@@ -63,6 +70,14 @@ CREATE TABLE IF NOT EXISTS api_keys (
     created_at INTEGER NOT NULL
 );
 """
+
+# Rules of the service an administrator can change, with their values; the first one is the default.
+# "creator" means the repository's creator and administrators.
+RULES = {
+    "repositoryCreate": ("everyone", "admins"),
+    "repositoryShare": ("creator", "admins"),
+    "repositoryManage": ("creator", "admins"),
+}
 
 # scrypt parameters: about 16 MiB of memory per hash.
 _SCRYPT_N, _SCRYPT_R, _SCRYPT_P = 2**14, 8, 1
@@ -364,6 +379,34 @@ class Store:
             (user, resource_id),
         )
         return [(r["user_name"], r["resource_id"]) for r in rows]
+
+    # Rules
+
+    def rules(self, defaults: dict[str, str] | None = None) -> dict[str, str]:
+        """Every rule with its value: as set, else from `defaults`, else the built-in default."""
+        stored = {r["name"]: r["value"] for r in self._query("SELECT name, value FROM settings")}
+        result = {}
+        for name, values in RULES.items():
+            # A value this version does not know (set by a newer one) is not guessed at: the strictest applies.
+            value = stored.get(f"rule.{name}", (defaults or {}).get(name, values[0]))
+            result[name] = value if value in values else values[-1]
+        return result
+
+    def set_rules(self, changes: dict[str, str]) -> None:
+        """Sets the given rules, all or none of them."""
+        for name, value in changes.items():
+            if name not in RULES:
+                raise ValueError(f"unknown rule: {name} (known: {', '.join(RULES)})")
+            if value not in RULES[name]:
+                raise ValueError(f"{name} must be one of: {', '.join(RULES[name])}")
+        if not changes:
+            return
+        rows = [part for name, value in changes.items() for part in (f"rule.{name}", value)]
+        self._execute(
+            f"INSERT INTO settings (name, value) VALUES {', '.join(['(?, ?)'] * len(changes))} "
+            "ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+            tuple(rows),
+        )
 
     # API keys
 

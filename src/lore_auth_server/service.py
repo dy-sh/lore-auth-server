@@ -17,7 +17,7 @@ from .proto import rebac_api_pb2 as rebac_pb
 from .proto import rebac_api_pb2_grpc as rebac_grpc
 from .proto import user_api_pb2 as user_pb
 from .proto import user_api_pb2_grpc as user_grpc
-from .store import ALL_REPOSITORIES, WRITE, ConflictError, Store, User
+from .store import ALL_REPOSITORIES, WRITE, ConflictError, Repository, Store, User
 from .tokens import TokenError, TokenIssuer
 
 log = logging.getLogger(__name__)
@@ -91,6 +91,16 @@ class Authority:
         self.store = store
         self.issuer = issuer
         self.sessions = LoginSessions(config.login_session_ttl_minutes * 60)
+
+    def rules(self) -> dict[str, str]:
+        """The rules in force; the configuration file gives a rule its value until one is set."""
+        return self.store.rules({"repositoryCreate": self.config.repository_create})
+
+    def may_manage(self, user: User, repository: Repository | None, rule: str) -> bool:
+        """Whether `user` may do what `rule` is about to `repository`: administrators always, its creator by the rule."""
+        if user.is_admin:
+            return True
+        return repository is not None and repository.creator == user.name and self.rules()[rule] == "creator"
 
     def login_url(self, session_code: str) -> str:
         return f"{self.config.public_web_url}/login?session={session_code}"
@@ -270,16 +280,20 @@ class Registry:
     def __init__(self, authority: Authority):
         self.a = authority
 
+    def _who(self, action: str) -> str:
+        who = "the creator or an administrator" if self.a.rules()["repositoryManage"] == "creator" else "administrators"
+        return f"only {who} may {action}"
+
     def _create(self, user: User, resource_id: str, name: str, context) -> None:
-        if self.a.config.repository_create == "admins" and not user.is_admin:
+        if self.a.rules()["repositoryCreate"] == "admins" and not user.is_admin:
             context.abort(grpc.StatusCode.PERMISSION_DENIED, "only administrators may create repositories")
         self.a.store.add_repository(resource_id, name, creator=user.name)
         log.info("user %s created repository %s (%s)", user.name, name, resource_id)
 
     def _delete(self, user: User, resource_id: str, context) -> None:
         repository = self.a.store.get_repository(resource_id)
-        if not user.is_admin and (repository is None or repository.creator != user.name):
-            context.abort(grpc.StatusCode.PERMISSION_DENIED, "only the creator or an administrator may delete")
+        if not self.a.may_manage(user, repository, "repositoryManage"):
+            context.abort(grpc.StatusCode.PERMISSION_DENIED, self._who("delete"))
         self.a.store.remove_repository(resource_id)
         log.info("user %s deleted repository %s", user.name, resource_id)
 
@@ -336,8 +350,8 @@ class RepositoryRegistryService(Registry, user_grpc.RepositoryRegistryServiceSer
         user = self.a.user_from_context(context)
         resource_id = self._resource_id(request.id, context)
         repository = self.a.store.get_repository(resource_id)
-        if not user.is_admin and (repository is None or repository.creator != user.name):
-            context.abort(grpc.StatusCode.PERMISSION_DENIED, "only the creator or an administrator may rename")
+        if not self.a.may_manage(user, repository, "repositoryManage"):
+            context.abort(grpc.StatusCode.PERMISSION_DENIED, self._who("rename"))
         if repository is None:
             context.abort(grpc.StatusCode.NOT_FOUND, "unknown repository")
         if not request.name:

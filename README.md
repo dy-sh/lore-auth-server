@@ -49,6 +49,7 @@ The service signs tokens with its own RSA key and writes the public key to `jwks
 | [Installing on Windows](docs/install-windows.md) | The same on Windows: Python, win-acme, a Task Scheduler task |
 | [Users and access](docs/users-and-access.md) | Users, grants, API keys, access rules, signing in as a Lore user |
 | [Configuration and security](docs/configuration.md) | Settings and what to keep private |
+| [Updating](docs/updating.md) | New versions, checked on a copy of the data first, and going back |
 | [Troubleshooting](docs/troubleshooting.md) | Common errors and their fixes |
 | [Admin API](docs/admin-api.md) | The HTTPS JSON API for GUI clients |
 | [Sign-in from apps](docs/app-sign-in.md) | A user name and password form in an app instead of the browser page |
@@ -66,7 +67,7 @@ The API is **on by default**. To turn it off, set `admin_api = false` under `[se
 
 ```bash
 curl -s https://lore.example.com:41343/.well-known/lore-admin
-# {"protocol": "lore-admin", "version": 1, "base": "/api/v1", "features": ["users", "grants", "grant-access", "repositories", "api-keys", "servers", "password-change", "admin-visibility"]}
+# {"protocol": "lore-admin", "version": 1, "base": "/api/v1", "features": ["users", "grants", "grant-access", "repositories", "api-keys", "servers", "password-change", "admin-visibility", "rules", "server-info"]}
 ```
 
 ## Limitations

@@ -16,9 +16,11 @@ from email.message import Message
 from typing import Any, BinaryIO, Protocol
 from urllib.parse import parse_qs, unquote, urlparse
 
+from . import __version__
 from .service import Authority
-from .store import ALL_REPOSITORIES, ApiKey, ConflictError, NotFoundError, User, api_key_id
+from .store import ALL_REPOSITORIES, RULES, ApiKey, ConflictError, NotFoundError, User, api_key_id
 from .tokens import TokenError, TokenExpired
+from .update import update_command
 
 log = logging.getLogger(__name__)
 
@@ -26,7 +28,8 @@ PROTOCOL = "lore-admin"
 VERSION = 1
 DISCOVERY_PATH = "/.well-known/lore-admin"
 BASE = "/api/v1"
-FEATURES = ["users", "grants", "grant-access", "repositories", "api-keys", "servers", "password-change", "admin-visibility"]
+FEATURES = ["users", "grants", "grant-access", "repositories", "api-keys", "servers", "password-change", "admin-visibility",
+            "rules", "server-info"]
 MAX_BODY_BYTES = 8192
 _DRAIN_LIMIT_BYTES = 1 << 20
 MAX_TEXT_LENGTH = 128  # display names and API key labels
@@ -89,6 +92,9 @@ ROUTES = [
     _route("GET", "api-keys", "list_api_keys", query={"user"}),
     _route("POST", "api-keys", "create_api_key", body=True),
     _route("DELETE", "api-keys/{}", "delete_api_keys"),
+    _route("GET", "rules", "get_rules", admin=False),
+    _route("PATCH", "rules", "change_rules", body=True),
+    _route("GET", "server", "get_server"),
     _route("GET", "servers", "list_servers", admin=False),
     _route("PUT", "servers", "put_server", body=True),
     _route("DELETE", "servers", "delete_server", body=True),
@@ -331,12 +337,12 @@ class AdminApi:
         }
 
     def _require_own(self, call: _Call, resource_id: str) -> None:
-        """A user who isn't an administrator may share only a repository they created."""
-        if call.user.is_admin:
-            return
+        """A user who isn't an administrator may share only a repository they created, if the rules let creators."""
         repository = self.store.get_repository(resource_id) if resource_id != ALL_REPOSITORIES else None
-        if repository is None or repository.creator != call.user.name:
-            raise ApiError(403, "forbidden", "only an administrator or the repository's creator can do this")
+        if not self.a.may_manage(call.user, repository, "repositoryShare"):
+            creators = self.a.rules()["repositoryShare"] == "creator"
+            who = "an administrator or the repository's creator" if creators else "an administrator"
+            raise ApiError(403, "forbidden", f"only {who} can do this")
 
     def _require_access(self, call: _Call, resource_id: str) -> None:
         """Anyone who can use a repository may see who else can: its creator, and users with a grant to it or to every repository."""
@@ -496,6 +502,21 @@ class AdminApi:
             for r in self.store.list_repositories()
         ]
         return Response(200, {"repositories": repositories})
+
+    def get_rules(self, call: _Call) -> Response:
+        return Response(200, {"rules": self.a.rules()})
+
+    def change_rules(self, call: _Call) -> Response:
+        before = self.a.rules()
+        self.store.set_rules(_fields(call.body, {}, {name: str for name in RULES}))
+        after = self.a.rules()
+        for name in RULES:
+            if before[name] != after[name]:
+                self._audit(call, "changed rule %s from %s to %s", name, before[name], after[name])
+        return Response(200, {"rules": after})
+
+    def get_server(self, call: _Call) -> Response:
+        return Response(200, {"name": "lore-auth-server", "version": __version__, "updateCommand": update_command()})
 
     def list_api_keys(self, call: _Call) -> Response:
         user = call.query.get("user")

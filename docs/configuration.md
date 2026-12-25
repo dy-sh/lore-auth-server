@@ -8,6 +8,8 @@ Without `tls_cert`/`tls_key` both listeners serve plain text. Use that only for 
 
 `server.admin_api` (default `true`) serves the [admin API](admin-api.md) on the login page listener. Set it to `false` to manage users only with the command line on the server.
 
+`policy.repository_create` is the starting value of the `repositoryCreate` [rule](users-and-access.md#rules). Once the rule is set by a command or from an app, the rule counts.
+
 ## Security notes
 
 - Keep `data_dir` private: `signing-key.pem` can mint tokens for any user. Back up `auth.db` and `signing-key.pem` together.

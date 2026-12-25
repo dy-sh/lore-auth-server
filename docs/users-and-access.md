@@ -49,7 +49,24 @@ A user who isn't an administrator sees administrators in the list of people only
 | Creator of a repository | clone, pull, push on that repository |
 | Anyone else | nothing; the repository is hidden from `lore repository list` |
 
-`policy.repository_create` controls whether every signed-in user (`everyone`) or only administrators (`admins`) can create repositories. Only the creator or an administrator can delete or rename a repository. A rename keeps the id, the grants and every copy; the old address stops working. It needs `user_url` in the Lore server's settings (see `install-linux.md`).
+### Rules
+
+Three rules say what people who aren't administrators may do. Administrators may always do everything.
+
+| Rule | Values | |
+|---|---|---|
+| `repositoryCreate` | `everyone` (default), `admins` | who creates repositories |
+| `repositoryShare` | `creator` (default), `admins` | who gives and takes away access to a repository: its creator and administrators, or administrators only |
+| `repositoryManage` | `creator` (default), `admins` | who deletes and renames a repository |
+
+```bash
+lore-auth rules list
+lore-auth rules set repositoryCreate admins
+```
+
+Administrators can also change them from a GUI client. A change applies at once, without a restart, and takes nothing away that was given before: access stays, and creators go on working with their repositories.
+
+A rename keeps the id, the grants and every copy; the old address stops working. It needs `user_url` in the Lore server's settings (see `install-linux.md`).
 
 A grant is write access unless it is made with `--read-only` (Lore 0.13 and later tell the two apart). Grants made before access levels existed are write access. Running `grant` again for the same user and repository changes the access. A grant to one repository and the `*` grant add up: the wider access wins.
 

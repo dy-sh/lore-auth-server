@@ -19,10 +19,10 @@ sudo apt install -y python3-venv
 sudo useradd --system --home-dir /var/lib/lore-auth-server --shell /usr/sbin/nologin lore-auth
 sudo install -d -o lore-auth -g lore-auth -m 0755 /var/lib/lore-auth-server
 sudo python3 -m venv /opt/lore-auth-server/venv
-sudo /opt/lore-auth-server/venv/bin/pip install git+https://github.com/dy-sh/lore-auth-server.git
+sudo /opt/lore-auth-server/venv/bin/pip install https://github.com/dy-sh/lore-auth-server/archive/refs/tags/v0.2.0.tar.gz
 ```
 
-To pin a version, append `@<tag or commit>` to the URL.
+Later versions are installed with `lore-auth-server update`, see [updating.md](updating.md).
 
 The data directory is world-readable (`0755`) on purpose: loreserver runs as a different user and reads `jwks.json` from it. The database and the signing key keep their own restrictive file modes.
 
@@ -92,6 +92,13 @@ sudo curl -fsSL -o /etc/systemd/system/lore-auth-server.service \
 sudo systemctl daemon-reload
 sudo systemctl enable --now lore-auth-server
 sudo journalctl -u lore-auth-server -n 20 --no-pager
+```
+
+Linux picks the ports of outgoing connections from a range that includes these. Keep it off them, or a restart may one day find its port taken:
+
+```bash
+echo 'net.ipv4.ip_local_reserved_ports = 41337-41347' | sudo tee /etc/sysctl.d/60-lore-ports.conf
+sudo sysctl -p /etc/sysctl.d/60-lore-ports.conf
 ```
 
 For convenience, define an alias for the admin commands:
@@ -214,6 +221,7 @@ sudo systemctl start loreserver
 
 ## Next
 
+- New versions: [updating.md](updating.md)
 - People and access: [users-and-access.md](users-and-access.md)
 - Settings and security: [configuration.md](configuration.md)
 - When something does not work: [troubleshooting.md](troubleshooting.md)
