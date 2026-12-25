@@ -20,6 +20,7 @@ log = logging.getLogger(__name__)
 JWKS_PATHS = ("/jwks.json", "/.well-known/jwks.json")
 # Apps that show their own sign-in form complete a Lore sign-in session here (JSON).
 SIGN_IN_PATH = "/api/sign-in"
+CLIENT_TIMEOUT = 30       # seconds a client may keep a connection silent
 MAX_FAILURES = 5          # failed attempts per client address ...
 FAILURE_WINDOW = 300      # ... within this many seconds before throttling
 
@@ -246,14 +247,40 @@ def make_handler(authority: Authority):
     return Handler
 
 
+class WebServer(ThreadingHTTPServer):
+    """Accepts connections without waiting for any of them.
+
+    The TLS handshake runs in the connection's own thread: done while accepting, one client
+    that connects and says nothing (a port scanner) would keep everybody else from signing in.
+    """
+
+    request_queue_size = 128
+    tls: ssl.SSLContext | None = None
+
+    def finish_request(self, request, client_address):
+        request.settimeout(CLIENT_TIMEOUT)
+        if self.tls is None:
+            super().finish_request(request, client_address)
+            return
+        try:
+            secure = self.tls.wrap_socket(request, server_side=True)
+        except OSError as e:  # includes ssl.SSLError and a timeout
+            log.debug("no TLS handshake with %s: %s", client_address[0], e)
+            return
+        try:
+            super().finish_request(secure, client_address)
+        finally:
+            self.shutdown_request(secure)
+
+
 def start_web_server(authority: Authority) -> ThreadingHTTPServer:
     host, port = authority.config.web_listen.rsplit(":", 1)
-    server = ThreadingHTTPServer((host, int(port)), make_handler(authority))
+    server = WebServer((host, int(port)), make_handler(authority))
     if authority.config.tls_cert:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(authority.config.tls_cert, authority.config.tls_key)
-        server.socket = context.wrap_socket(server.socket, server_side=True)
+        server.tls = context
     threading.Thread(target=server.serve_forever, name="web", daemon=True).start()
     log.info("web listener on %s (%s)", authority.config.web_listen, "https" if authority.config.tls_cert else "http")
     return server

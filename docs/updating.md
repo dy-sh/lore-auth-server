@@ -36,13 +36,13 @@ The older version doesn't have the `update` command if it is 0.1.0; update again
 
 ## The first update, from 0.1.0
 
-Version 0.1.0 has no `update` command. Install 0.2.0 next to it, and let it do the update:
+Version 0.1.0 has no `update` command. Install 0.2.1 next to it, and let it do the update:
 
 ```bash
-V=/opt/lore-auth-server/versions/0.2.0
+V=/opt/lore-auth-server/versions/0.2.1
 sudo mkdir -p /opt/lore-auth-server/versions
 sudo python3 -m venv $V
-sudo $V/bin/pip install https://github.com/dy-sh/lore-auth-server/archive/refs/tags/v0.2.0.tar.gz
+sudo $V/bin/pip install https://github.com/dy-sh/lore-auth-server/archive/refs/tags/v0.2.1.tar.gz
 sudo $V/bin/lore-auth-server update
 ```
 
@@ -76,7 +76,7 @@ Stop-ScheduledTask lore-auth-server
 Copy-Item data "data-before-update" -Recurse
 Rename-Item venv venv-old
 py -m venv venv
-venv\Scripts\pip install https://github.com/dy-sh/lore-auth-server/archive/refs/tags/v0.2.0.tar.gz
+venv\Scripts\pip install https://github.com/dy-sh/lore-auth-server/archive/refs/tags/v0.2.1.tar.gz
 Start-ScheduledTask lore-auth-server
 curl.exe https://lore.example.com:41343/health      # ok
 ```
