@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from . import __version__
 from .service import Authority
-from .store import ALL_REPOSITORIES, RULES, ApiKey, ConflictError, NotFoundError, User, api_key_id
+from .store import ALL_REPOSITORIES, RULES, ApiKey, ConflictError, NotFoundError, Repository, User, api_key_id
 from .tokens import TokenError, TokenExpired
 from .update import update_command
 
@@ -29,7 +29,7 @@ VERSION = 1
 DISCOVERY_PATH = "/.well-known/lore-admin"
 BASE = "/api/v1"
 FEATURES = ["users", "grants", "grant-access", "repositories", "api-keys", "servers", "password-change", "admin-visibility",
-            "rules", "server-info"]
+            "rules", "rule-visibility", "server-info"]
 MAX_BODY_BYTES = 8192
 _DRAIN_LIMIT_BYTES = 1 << 20
 MAX_TEXT_LENGTH = 128  # display names and API key labels
@@ -92,7 +92,7 @@ ROUTES = [
     _route("GET", "api-keys", "list_api_keys", query={"user"}),
     _route("POST", "api-keys", "create_api_key", body=True),
     _route("DELETE", "api-keys/{}", "delete_api_keys"),
-    _route("GET", "rules", "get_rules", admin=False),
+    _route("GET", "rules", "get_rules", query={"repository"}, admin=False),
     _route("PATCH", "rules", "change_rules", body=True),
     _route("GET", "server", "get_server"),
     _route("GET", "servers", "list_servers", admin=False),
@@ -108,6 +108,9 @@ class _Call:
     params: list[str]
     query: dict[str, str]
     body: dict[str, Any]
+
+
+_KINDS = {bool: "boolean", str: "string", list: "list"}
 
 
 def _unauthenticated(message: str, invalid_token: bool = True) -> ApiError:
@@ -131,7 +134,7 @@ def _fields(body: dict[str, Any], required: dict[str, type], optional: dict[str,
     for name, value in body.items():
         kind = allowed[name]
         if not isinstance(value, kind):
-            raise _bad_request(f"{name} must be a {'boolean' if kind is bool else 'string'}")
+            raise _bad_request(f"{name} must be a {_KINDS[kind]}")
     return body
 
 
@@ -337,18 +340,34 @@ class AdminApi:
         }
 
     def _require_own(self, call: _Call, resource_id: str) -> None:
-        """A user who isn't an administrator may share only a repository they created, if the rules let creators."""
-        repository = self.store.get_repository(resource_id) if resource_id != ALL_REPOSITORIES else None
-        if not self.a.may_manage(call.user, repository, "repositoryShare"):
-            creators = self.a.rules()["repositoryShare"] == "creator"
+        """A user who isn't an administrator may change who has a repository only if they created it and the rules let creators."""
+        if not self.a.may_manage(call.user, self._repository(resource_id), "repositoryShare"):
+            creators = self.a.rules()["repositoryShare"] != "admins"
             who = "an administrator or the repository's creator" if creators else "an administrator"
-            raise ApiError(403, "forbidden", f"only {who} can do this")
+            raise ApiError(403, "forbidden", self.a.refusal("repositoryShare", who, "do this"))
+
+    def _repository(self, resource_id: str) -> Repository | None:
+        return self.store.get_repository(resource_id) if resource_id != ALL_REPOSITORIES else None
+
+    def _require_share(self, call: _Call, user: str, resource_id: str, access: str, push_protected: bool) -> None:
+        """Who may give this access. A member who shares by the rule only adds: never takes away or
+        narrows what a person has, and never gives pushes to protected branches."""
+        repository = self._repository(resource_id)
+        if self.a.may_manage(call.user, repository, "repositoryShare"):
+            return
+        if not self.a.may_share(call.user, repository):
+            self._require_own(call, resource_id)
+        if push_protected:
+            raise ApiError(403, "forbidden", "you may not give pushes to protected branches")
+        has = self.store.grant_details(user, resource_id)
+        if has and (has[0].push_protected or (has[0].access == "write" and access == "read")):
+            raise ApiError(403, "forbidden", "you may not take away access this person has")
 
     def _require_access(self, call: _Call, resource_id: str) -> None:
         """Anyone who can use a repository may see who else can: its creator, and users with a grant to it or to every repository."""
         if call.user.is_admin:
             return
-        repository = self.store.get_repository(resource_id) if resource_id != ALL_REPOSITORIES else None
+        repository = self._repository(resource_id)
         mine = self.store.grants_of(call.user.name)
         if repository is None or (repository.creator != call.user.name and resource_id not in mine and ALL_REPOSITORIES not in mine):
             raise ApiError(403, "forbidden", "you have no access to this repository")
@@ -471,7 +490,8 @@ class AdminApi:
         body = _fields(call.body, {"user": str, "repository": str}, optional)
         user = _not_empty(body["user"], "user")
         resource_id = self.store.resolve_repository(_not_empty(body["repository"], "repository"))
-        self._require_own(call, resource_id)
+        if not self.a.may_share(call.user, self._repository(resource_id)):
+            self._require_own(call, resource_id)
         self._require_user(user)
         if not call.user.is_admin and self.store.get_user(user).disabled:
             raise NotFoundError(f"no such user: {user}")
@@ -485,6 +505,7 @@ class AdminApi:
             raise _bad_request("access must be \"read\" or \"write\"")
         if push_protected and access == "read":
             raise _bad_request("pushProtected needs write access")
+        self._require_share(call, user, resource_id, access, push_protected)
         self.store.grant(user, resource_id, access, push_protected)
         self._audit(call, "granted %s %s access to %s%s", user, access, _repository_id(resource_id),
                     " with pushes to protected branches" if push_protected else "")
@@ -492,6 +513,7 @@ class AdminApi:
 
     def delete_grant(self, call: _Call) -> Response:
         user, resource_id = self._grant_target(call)
+        self._require_own(call, resource_id)
         self.store.revoke(user, resource_id)
         self._audit(call, "revoked access of %s to %s", user, _repository_id(resource_id))
         return Response(204)
@@ -504,16 +526,38 @@ class AdminApi:
         return Response(200, {"repositories": repositories})
 
     def get_rules(self, call: _Call) -> Response:
-        return Response(200, {"rules": self.a.rules()})
+        repository = call.query.get("repository")
+        return Response(200, self._rules_json(call, self.store.resolve_repository(repository) if repository else None))
+
+    def _rules_json(self, call: _Call, resource_id: str | None = None) -> dict:
+        """The rules the caller may see, and what the caller may do, hidden rules included."""
+        rules, hidden, user = self.a.rules(), self.store.hidden_rules(), call.user
+        can = {"create": self.a.may_create(user)}
+        if resource_id is not None:
+            self._require_access(call, resource_id)
+            repository = self._repository(resource_id)
+            can["share"] = self.a.may_share(user, repository)
+            can["unshare"] = self.a.may_manage(user, repository, "repositoryShare")
+            can["manage"] = self.a.may_manage(user, repository, "repositoryManage")
+        if user.is_admin:
+            return {"rules": rules, "hidden": hidden, "can": can}
+        return {"rules": {name: value for name, value in rules.items() if name not in hidden}, "can": can}
 
     def change_rules(self, call: _Call) -> Response:
         before = self.a.rules()
-        self.store.set_rules(_fields(call.body, {}, {name: str for name in RULES}))
+        changes = dict(_fields(call.body, {}, {**{name: str for name in RULES}, "hidden": list}))
+        hidden = changes.pop("hidden", None)
+        if hidden is not None and not all(isinstance(name, str) and name in RULES for name in hidden):
+            raise _bad_request(f"hidden must list rules: {', '.join(RULES)}")
+        self.store.set_rules(changes)
+        if hidden is not None and set(hidden) != set(self.store.hidden_rules()):
+            self.store.set_hidden_rules(hidden)
+            self._audit(call, "hid these rules from users: %s", ", ".join(self.store.hidden_rules()) or "none")
         after = self.a.rules()
         for name in RULES:
             if before[name] != after[name]:
                 self._audit(call, "changed rule %s from %s to %s", name, before[name], after[name])
-        return Response(200, {"rules": after})
+        return Response(200, self._rules_json(call))
 
     def get_server(self, call: _Call) -> Response:
         return Response(200, {"name": "lore-auth-server", "version": __version__, "updateCommand": update_command()})

@@ -56,13 +56,17 @@ Three rules say what people who aren't administrators may do. Administrators may
 | Rule | Values | |
 |---|---|---|
 | `repositoryCreate` | `everyone` (default), `admins` | who creates repositories |
-| `repositoryShare` | `creator` (default), `admins` | who gives and takes away access to a repository: its creator and administrators, or administrators only |
+| `repositoryShare` | `creator` (default), `members`, `admins` | who gives access to a repository: its creator and administrators; also everyone who may write to it; or administrators only. With `members`, they only add: taking access away, narrowing it and pushes to protected branches stay with the creator and administrators |
 | `repositoryManage` | `creator` (default), `admins` | who deletes and renames a repository |
 
 ```bash
 lore-auth rules list
 lore-auth rules set repositoryCreate admins
+lore-auth rules hide repositoryCreate          # users are not told this rule
+lore-auth rules show repositoryCreate
 ```
+
+Every user can read the rules, except those an administrator hides. Hiding changes nothing about what is allowed: a client still learns what its own user may do, and a refusal says only to ask an administrator.
 
 Administrators can also change them from a GUI client. A change applies at once, without a restart, and takes nothing away that was given before: access stays, and creators go on working with their repositories.
 

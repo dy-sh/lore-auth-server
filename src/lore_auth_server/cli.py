@@ -146,6 +146,8 @@ def build_parser() -> argparse.ArgumentParser:
     rset = rules.add_parser("set", help="change a rule")
     rset.add_argument("name", choices=RULES)
     rset.add_argument("value")
+    for name, help_text in (("hide", "don't tell a rule to users who aren't administrators"), ("show", "tell it again")):
+        rules.add_parser(name, help=help_text).add_argument("name", choices=RULES)
 
     for name, help_text in (("update", "update the installed service, checked on a copy of its data first (Linux, as root)"),
                             ("rollback", "go back to the version before the last update (Linux, as root)")):
@@ -252,8 +254,12 @@ def _admin_command(args, store: Store, config: Config) -> None:
     elif args.cmd == "rules":
         if args.action == "set":
             store.set_rules({args.name: args.value})
+        elif args.action in ("hide", "show"):
+            others = [name for name in store.hidden_rules() if name != args.name]
+            store.set_hidden_rules([*others, args.name] if args.action == "hide" else others)
+        hidden = store.hidden_rules()
         for name, value in store.rules({"repositoryCreate": config.repository_create}).items():
-            print(f"{name:<18} {value:<10} (one of: {', '.join(RULES[name])})")
+            print(f"{name:<18} {value:<10} (one of: {', '.join(RULES[name])}){'  hidden from users' if name in hidden else ''}")
     elif args.cmd == "apikey":
         if args.action == "create":
             print(store.create_api_key(args.user, args.label))

@@ -92,6 +92,7 @@ Content-Type: application/json
 | `api-keys` | `GET /api-keys`, `POST /api-keys`, `DELETE /api-keys/{name}` |
 | `servers` | `GET /servers`, `PUT /servers`, `DELETE /servers` |
 | `rules` | `GET /rules`, `PATCH /rules` |
+| `rule-visibility` | Rules can be hidden from users, and `GET /rules` says what the caller may do, see [Rules](#rules). |
 | `server-info` | `GET /server` |
 | `password-change` | `PUT /me/password`: every user changes their own password. |
 | `admin-visibility` | Users carry `visibleToUsers`, which `PATCH /users/{name}` changes, see [Users](#users). |
@@ -578,18 +579,32 @@ What users who aren't administrators may do. Administrators may always do everyt
 | Field | Values | Meaning |
 |---|---|---|
 | `repositoryCreate` | `everyone`, `admins` | who creates repositories |
-| `repositoryShare` | `creator`, `admins` | who changes the grants of a repository: its creator and administrators, or administrators only |
+| `repositoryShare` | `creator`, `members`, `admins` | who gives access to a repository: its creator and administrators; also every user who may write to it; or administrators only |
 | `repositoryManage` | `creator`, `admins` | who deletes and renames a repository |
+
+With `members`, a user who may write to the repository can add a grant or raise one from `read` to `write`. Removing a grant, narrowing it and `pushProtected` stay with the creator and administrators.
 
 Later versions MAY add rules and values. A client MUST ignore a rule it doesn't know, and MUST NOT change a rule whose value it doesn't know.
 
 #### GET /rules
 
-Available to every signed-in user, so that a client doesn't offer what will be refused.
+Available to every signed-in user, so that a client doesn't offer what will be refused. The optional query parameter `repository` (name or ID) adds what the caller may do to that repository; without access to it the answer is `403 forbidden`.
 
 ```json
-{ "rules": { "repositoryCreate": "everyone", "repositoryShare": "creator", "repositoryManage": "creator" } }
+{
+  "rules": { "repositoryCreate": "everyone", "repositoryShare": "creator", "repositoryManage": "creator" },
+  "hidden": ["repositoryManage"],
+  "can": { "create": true, "share": true, "unshare": true, "manage": true }
+}
 ```
+
+| Field | Meaning |
+|---|---|
+| `rules` | the rules with their values; a hidden rule is there only for administrators |
+| `hidden` | only for administrators: the rules users are not told about |
+| `can` | what the caller may do, whether or not they see the rule: `create` repositories and, with `repository`, `share` it (give access), `unshare` it (take access away or narrow it) and `manage` it (rename and delete) |
+
+`hidden`, `can` and the `repository` parameter come with the feature `rule-visibility`. A client decides by `can` where it is present, and MUST NOT guess the value of a rule it wasn't given.
 
 #### PATCH /rules
 
@@ -598,8 +613,10 @@ Changes the rules given in the body, all of them or none, and returns every rule
 ```http
 PATCH /api/v1/rules
 
-{ "repositoryShare": "admins" }
+{ "repositoryShare": "admins", "hidden": ["repositoryShare"] }
 ```
+
+`hidden`, when given, replaces the whole list of hidden rules.
 
 ### Server information
 

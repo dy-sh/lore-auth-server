@@ -71,11 +71,12 @@ CREATE TABLE IF NOT EXISTS api_keys (
 );
 """
 
-# Rules of the service an administrator can change, with their values; the first one is the default.
-# "creator" means the repository's creator and administrators.
+# Rules of the service an administrator can change, with their values; the first one is the default,
+# the last one the strictest. "creator" means the repository's creator and administrators; "members"
+# also everyone who may write to it.
 RULES = {
     "repositoryCreate": ("everyone", "admins"),
-    "repositoryShare": ("creator", "admins"),
+    "repositoryShare": ("creator", "members", "admins"),
     "repositoryManage": ("creator", "admins"),
 }
 
@@ -406,6 +407,27 @@ class Store:
             f"INSERT INTO settings (name, value) VALUES {', '.join(['(?, ?)'] * len(changes))} "
             "ON CONFLICT(name) DO UPDATE SET value = excluded.value",
             tuple(rows),
+        )
+
+    def hidden_rules(self) -> list[str]:
+        """The rules users who aren't administrators are not told about."""
+        stored = self._stored_hidden()
+        return [name for name in RULES if name in stored]
+
+    def _stored_hidden(self) -> set[str]:
+        rows = self._query("SELECT value FROM settings WHERE name = 'rules.hidden'")
+        return set(rows[0]["value"].split()) if rows else set()
+
+    def set_hidden_rules(self, names: list[str]) -> None:
+        """Hides exactly these rules; one a newer version hid stays hidden there."""
+        for name in names:
+            if name not in RULES:
+                raise ValueError(f"unknown rule: {name} (known: {', '.join(RULES)})")
+        kept = {name for name in self._stored_hidden() if name not in RULES}
+        self._execute(
+            "INSERT INTO settings (name, value) VALUES ('rules.hidden', ?) "
+            "ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+            (" ".join(sorted({*names, *kept})),),
         )
 
     # API keys

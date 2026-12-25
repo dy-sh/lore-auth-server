@@ -96,11 +96,29 @@ class Authority:
         """The rules in force; the configuration file gives a rule its value until one is set."""
         return self.store.rules({"repositoryCreate": self.config.repository_create})
 
+    def may_create(self, user: User) -> bool:
+        return user.is_admin or self.rules()["repositoryCreate"] == "everyone"
+
     def may_manage(self, user: User, repository: Repository | None, rule: str) -> bool:
         """Whether `user` may do what `rule` is about to `repository`: administrators always, its creator by the rule."""
         if user.is_admin:
             return True
-        return repository is not None and repository.creator == user.name and self.rules()[rule] == "creator"
+        return repository is not None and repository.creator == user.name and self.rules()[rule] != "admins"
+
+    def may_share(self, user: User, repository: Repository | None) -> bool:
+        """Whether `user` may give someone access to `repository`: as `may_manage`, and by the rule
+        everyone who may write to it. Taking access away stays with the creator and administrators."""
+        if self.may_manage(user, repository, "repositoryShare"):
+            return True
+        if repository is None or self.rules()["repositoryShare"] != "members":
+            return False
+        return WRITE in (self.permissions(user, repository.resource_id) or [])
+
+    def refusal(self, rule: str, who: str, action: str) -> str:
+        """Why `rule` refuses `action`; a hidden rule is not told."""
+        if rule in self.store.hidden_rules():
+            return f"you may not {action}: ask an administrator"
+        return f"only {who} may {action}"
 
     def login_url(self, session_code: str) -> str:
         return f"{self.config.public_web_url}/login?session={session_code}"
@@ -282,11 +300,12 @@ class Registry:
 
     def _who(self, action: str) -> str:
         who = "the creator or an administrator" if self.a.rules()["repositoryManage"] == "creator" else "administrators"
-        return f"only {who} may {action}"
+        return self.a.refusal("repositoryManage", who, action)
 
     def _create(self, user: User, resource_id: str, name: str, context) -> None:
-        if self.a.rules()["repositoryCreate"] == "admins" and not user.is_admin:
-            context.abort(grpc.StatusCode.PERMISSION_DENIED, "only administrators may create repositories")
+        if not self.a.may_create(user):
+            why = self.a.refusal("repositoryCreate", "administrators", "create repositories")
+            context.abort(grpc.StatusCode.PERMISSION_DENIED, why)
         self.a.store.add_repository(resource_id, name, creator=user.name)
         log.info("user %s created repository %s (%s)", user.name, name, resource_id)
 

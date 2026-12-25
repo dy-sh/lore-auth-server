@@ -109,7 +109,7 @@ class AdminApiTest(unittest.TestCase):
             {"protocol": "lore-admin", "version": 1, "base": "/api/v1",
              "features": ["users", "grants", "grant-access", "repositories", "api-keys", "servers",
                           "password-change", "admin-visibility",
-                         "rules", "server-info"]},
+                         "rules", "rule-visibility", "server-info"]},
         )
         self.assertError(self.call("POST", "/.well-known/lore-admin", body={}), 405, "method_not_allowed")
 
