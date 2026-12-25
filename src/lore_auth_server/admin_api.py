@@ -10,15 +10,17 @@ import json
 import logging
 import re
 import sqlite3
+import threading
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.message import Message
 from typing import Any, BinaryIO, Protocol
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import __version__
+from . import __version__, i18n, links, mail
 from .service import Authority
-from .store import ALL_REPOSITORIES, RULES, ApiKey, ConflictError, NotFoundError, Repository, User, api_key_id
+from .store import ALL_REPOSITORIES, RULES, ApiKey, ConflictError, Link, NotFoundError, Repository, User, api_key_id, server_url
 from .tokens import TokenError, TokenExpired
 from .update import update_command
 
@@ -29,10 +31,12 @@ VERSION = 1
 DISCOVERY_PATH = "/.well-known/lore-admin"
 BASE = "/api/v1"
 FEATURES = ["users", "grants", "grant-access", "repositories", "api-keys", "servers", "password-change", "admin-visibility",
-            "rules", "rule-visibility", "server-info"]
+            "rules", "rule-visibility", "server-info", "invitations", "password-links", "email"]
 MAX_BODY_BYTES = 8192
 _DRAIN_LIMIT_BYTES = 1 << 20
 MAX_TEXT_LENGTH = 128  # display names and API key labels
+MAX_OPEN_INVITATIONS = 50  # of one user who isn't an administrator
+MAX_LETTERS_PER_HOUR = 30  # sent for one user: this service must not become a way to mail strangers
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 
 
@@ -85,6 +89,11 @@ ROUTES = [
     _route("PATCH", "users/{}", "update_user", body=True),
     _route("DELETE", "users/{}", "delete_user"),
     _route("PUT", "users/{}/password", "set_password", body=True),
+    _route("POST", "users/{}/password-link", "create_password_link", body=True),
+    _route("GET", "invitations", "list_invitations", admin=False),
+    _route("POST", "invitations", "create_invitation", body=True, admin=False),
+    _route("POST", "invitations/{}/renew", "renew_invitation", body=True, admin=False),
+    _route("DELETE", "invitations/{}", "delete_invitation", admin=False),
     _route("GET", "grants", "list_grants", query={"user", "repository"}, admin=False),
     _route("PUT", "grants", "put_grant", body=True, admin=False),
     _route("DELETE", "grants", "delete_grant", body=True, admin=False),
@@ -164,8 +173,10 @@ def _repository_id(resource_id: str) -> str:
     return resource_id.removeprefix("urc-")
 
 
-def _user_json(user: User) -> dict:
+def _user_json(user: User, private: bool = True) -> dict:
+    """`private`: with what only administrators see."""
     return {
+        **({"email": user.email} if private else {}),
         "name": user.name,
         "displayName": user.display_name,
         "admin": user.is_admin,
@@ -186,6 +197,8 @@ class AdminApi:
         # Wrong current passwords, counted per account: guessing one needs its token already.
         self.password_throttle = password_throttle or throttle
         self.enabled = authority.config.admin_api
+        self._letters: dict[str, list[float]] = {}
+        self._letters_lock = threading.Lock()
 
     def handles(self, path: str) -> bool:
         return self.enabled and (path == DISCOVERY_PATH or path == BASE or path.startswith(BASE + "/"))
@@ -379,7 +392,7 @@ class AdminApi:
 
     def get_me(self, call: _Call) -> Response:
         user = call.user
-        return Response(200, {"name": user.name, "displayName": user.display_name, "admin": user.is_admin})
+        return Response(200, {"name": user.name, "displayName": user.display_name, "admin": user.is_admin, "email": user.email})
 
     def list_users(self, call: _Call) -> Response:
         users = self.store.list_users()
@@ -389,7 +402,7 @@ class AdminApi:
         if not call.user.is_admin:
             seen = self._people_around(call.user.name)
             users = [u for u in users if not u.disabled and (not u.is_admin or u.visible_to_users or u.name in seen)]
-        return Response(200, {"users": [_user_json(u) for u in users]})
+        return Response(200, {"users": [_user_json(u, call.user.is_admin) for u in users]})
 
     def _people_around(self, name: str) -> set[str]:
         """The creators and grant holders of the repositories `name` can use."""
@@ -407,23 +420,28 @@ class AdminApi:
         return people
 
     def create_user(self, call: _Call) -> Response:
-        body = _fields(call.body, {"name": str, "password": str}, {"displayName": str, "admin": bool})
+        body = _fields(call.body, {"name": str, "password": str}, {"displayName": str, "admin": bool, "email": str})
         name = body["name"]
+        email = mail.check_address(body["email"]) if body.get("email") else ""
         display_name = _text(body.get("displayName", ""), "displayName")
         is_admin = body.get("admin", False)
         self.store.add_user(name, body["password"], display_name, is_admin)
+        if email:
+            self.store.set_email(name, email)
         self._audit(call, "created user %s%s", name, " (administrator)" if is_admin else "")
         return Response(201, _user_json(self._require_user(name)))
 
     def update_user(self, call: _Call) -> Response:
-        body = _fields(call.body, {}, {"displayName": str, "admin": bool, "disabled": bool, "visibleToUsers": bool})
+        body = _fields(call.body, {}, {"displayName": str, "admin": bool, "disabled": bool, "visibleToUsers": bool, "email": str})
         if not body:
-            raise _bad_request("nothing to change: send displayName, admin, disabled or visibleToUsers")
+            raise _bad_request("nothing to change: send displayName, admin, disabled, visibleToUsers or email")
         name = call.params[0]
         display_name = _text(body["displayName"], "displayName") if "displayName" in body else None
         self._require_user(name)
         if name == call.user.name and (body.get("admin") is False or body.get("disabled") is True):
             raise ApiError(409, "conflict", "you cannot remove your own administrator rights or disable yourself")
+        if "email" in body:
+            self.store.set_email(name, mail.check_address(body["email"]) if body["email"] else "")
         if display_name is not None:
             self.store.set_display_name(name, display_name)
         if "admin" in body:
@@ -433,7 +451,7 @@ class AdminApi:
         if "visibleToUsers" in body:
             self.store.set_visible_to_users(name, body["visibleToUsers"])
         changes = ", ".join(
-            f"{key}={body[key]!r}" for key in ("displayName", "admin", "disabled", "visibleToUsers") if key in body
+            f"{key}={body[key]!r}" for key in ("displayName", "admin", "disabled", "visibleToUsers", "email") if key in body
         )
         self._audit(call, "updated user %s: %s", name, changes)
         return Response(200, _user_json(self._require_user(name)))
@@ -468,6 +486,132 @@ class AdminApi:
         self.store.remove_user(name)
         self._audit(call, "deleted user %s", name)
         return Response(204)
+
+    # Links: the answer to creating one is the only place that has it
+
+    def _invitation_json(self, link: Link, names: dict[str, str]) -> dict:
+        return {
+            "id": link.id,
+            "email": link.email,
+            "displayName": link.display_name,
+            "admin": link.is_admin,
+            "repository": _repository_id(link.resource_id) if link.resource_id else None,
+            "repositoryName": names.get(link.resource_id),
+            "access": link.access,
+            "pushProtected": link.push_protected,
+            "invitedBy": link.created_by,
+            "createdAt": _timestamp(link.created_at),
+            "expiresAt": _timestamp(link.expires_at),
+            "works": self.a.link_works(link),
+        }
+
+    def _deliver(self, call: _Call, link: Link, token: str, address: str, body: dict) -> dict:
+        """The link itself, mailed when asked. A letter that fails leaves the link to be passed on by hand."""
+        url = links.url(self.a, link.kind, token)
+        answer = {"url": url, "expiresAt": _timestamp(link.expires_at), "sent": False, "mailError": None}
+        if body.get("send"):
+            try:
+                self._count_letter(call.user.name)
+                links.send(self.a, link, address, url, body.get("language", "en"))
+                answer["sent"] = True
+                self._audit(call, "mailed a link (%s) to %s", link.kind, address)
+            except mail.MailError as e:
+                log.warning("could not mail a link to %s: %s", address, e)
+                answer["mailError"] = str(e)
+        return answer
+
+    def _count_letter(self, user: str) -> None:
+        with self._letters_lock:
+            recent = [t for t in self._letters.get(user, []) if t > time.time() - 3600]
+            if len(recent) >= MAX_LETTERS_PER_HOUR:
+                raise mail.MailError("too many letters in an hour, pass the link on yourself")
+            self._letters[user] = [*recent, time.time()]
+
+    @staticmethod
+    def _check_delivery(body: dict, address: str) -> None:
+        if body.get("send") and not address:
+            raise _bad_request("sending needs an email address")
+        if body.get("language", "en") not in i18n.LANGUAGES:
+            raise _bad_request(f"language must be one of: {', '.join(i18n.LANGUAGES)}")
+
+    def list_invitations(self, call: _Call) -> Response:
+        names = self._repository_names()
+        found = self.store.invitations(None if call.user.is_admin else call.user.name)
+        return Response(200, {"invitations": [self._invitation_json(i, names) for i in found],
+                              "mail": self.a.config.mail is not None})
+
+    def create_invitation(self, call: _Call) -> Response:
+        body = _fields(call.body, {}, {"email": str, "displayName": str, "admin": bool, "repository": str, "access": str,
+                                       "pushProtected": bool, "server": str, "appLink": str, "send": bool, "language": str})
+        user, admin = call.user, body.get("admin", False)
+        address = mail.check_address(body["email"]) if body.get("email") else ""
+        self._check_delivery(body, address)
+        access, push_protected = body.get("access", "write"), body.get("pushProtected", False)
+        if access not in ("read", "write"):
+            raise _bad_request("access must be \"read\" or \"write\"")
+        if push_protected and access == "read":
+            raise _bad_request("pushProtected needs write access")
+        resource_id = self.store.resolve_repository(body["repository"]) if body.get("repository") else ""
+        if not user.is_admin:
+            repository = self._repository(resource_id) if resource_id else None
+            if admin or push_protected or repository is None or not self.a.may_invite(user, repository):
+                why = "you may invite only to a repository you may share, without administrator rights"
+                if self.a.rules()["userInvite"] != "everyone":
+                    why = self.a.refusal("userInvite", "administrators", "invite new people")
+                raise ApiError(403, "forbidden", why)
+            if len(self.store.invitations(user.name)) >= MAX_OPEN_INVITATIONS:
+                raise ApiError(409, "conflict", "too many invitations wait for an answer: withdraw some first")
+        elif resource_id and resource_id != ALL_REPOSITORIES and self.store.get_repository(resource_id) is None:
+            raise NotFoundError(f"unknown repository: {body['repository']}")
+        server = server_url(body["server"]) if body.get("server") else ""
+        if server and urlparse(server).hostname not in self.a.config.audience:
+            raise _bad_request("server is not one of this service")
+        app_link = body.get("appLink", "")
+        if app_link and (not app_link.startswith(links.APP_LINK_PREFIX) or len(app_link) > 2000 or _CONTROL_CHARS.search(app_link)):
+            raise _bad_request(f"appLink must start with {links.APP_LINK_PREFIX}")
+        link, token = self.store.create_link(
+            "invite", self.a.config.invitation_ttl_days * 86400, created_by=user.name, email=address,
+            display_name=_text(body.get("displayName", ""), "displayName"), is_admin=int(admin), resource_id=resource_id,
+            access=access, push_protected=int(push_protected), server=server, app_link=app_link)
+        self._audit(call, "invited %s to %s%s", address or "a person", _repository_id(resource_id) if resource_id else "the server",
+                    " as an administrator" if admin else "")
+        answer = self._deliver(call, link, token, address, body)
+        return Response(201, {**self._invitation_json(link, self._repository_names()), **answer})
+
+    def _own_invitation(self, call: _Call) -> Link:
+        found = self.store.invitations(None if call.user.is_admin else call.user.name)
+        link = next((i for i in found if i.id == call.params[0]), None)
+        if link is None:
+            raise NotFoundError(f"no such invitation: {call.params[0]}")
+        return link
+
+    def renew_invitation(self, call: _Call) -> Response:
+        body = _fields(call.body, {}, {"send": bool, "language": str})
+        link = self._own_invitation(call)
+        self._check_delivery(body, link.email)
+        link, token = self.store.renew_invitation(link.id, self.a.config.invitation_ttl_days * 86400)
+        self._audit(call, "renewed the invitation of %s", link.email or "a person")
+        if not self.a.link_works(link):
+            raise ApiError(409, "conflict", "this invitation no longer works: its author may not invite there any more")
+        answer = self._deliver(call, link, token, link.email, body)
+        return Response(200, {**self._invitation_json(link, self._repository_names()), **answer})
+
+    def delete_invitation(self, call: _Call) -> Response:
+        link = self._own_invitation(call)
+        self.store.remove_invitation(link.id)
+        self._audit(call, "withdrew the invitation of %s", link.email or "a person")
+        return Response(204)
+
+    def create_password_link(self, call: _Call) -> Response:
+        body = _fields(call.body, {}, {"send": bool, "language": str})
+        user = self._require_user(call.params[0])
+        self._check_delivery(body, user.email)
+        if user.disabled:
+            raise ApiError(409, "conflict", "this account is disabled")
+        link, token = self.store.create_link("password", self.a.config.password_link_ttl_hours * 3600,
+                                             created_by=call.user.name, user_name=user.name)
+        self._audit(call, "made a password link for user %s", user.name)
+        return Response(201, self._deliver(call, link, token, user.email, body))
 
     def list_grants(self, call: _Call) -> Response:
         user = call.query.get("user")
@@ -532,10 +676,11 @@ class AdminApi:
     def _rules_json(self, call: _Call, resource_id: str | None = None) -> dict:
         """The rules the caller may see, and what the caller may do, hidden rules included."""
         rules, hidden, user = self.a.rules(), self.store.hidden_rules(), call.user
-        can = {"create": self.a.may_create(user)}
+        can = {"create": self.a.may_create(user), "invite": self.a.may_invite(user)}
         if resource_id is not None:
             self._require_access(call, resource_id)
             repository = self._repository(resource_id)
+            can["invite"] = self.a.may_invite(user, repository)
             can["share"] = self.a.may_share(user, repository)
             can["unshare"] = self.a.may_manage(user, repository, "repositoryShare")
             can["manage"] = self.a.may_manage(user, repository, "repositoryManage")

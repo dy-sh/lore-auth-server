@@ -10,7 +10,31 @@ Without `tls_cert`/`tls_key` both listeners serve plain text. Use that only for 
 
 `policy.repository_create` is the starting value of the `repositoryCreate` [rule](users-and-access.md#rules). Once the rule is set by a command or from an app, the rule counts.
 
+`links.invitation_ttl_days` (7) and `links.password_link_ttl_hours` (24) say how long [invitations and password links](users-and-access.md#invitations-and-password-links) work.
+
+### Mail
+
+The optional `[mail]` section names a mail server that delivers these links. Without it everything works, and links are passed on by hand.
+
+| Key | |
+|---|---|
+| `host`, `port` | the mail server (`port` is 587 by default) |
+| `security` | `starttls` (default), `tls` (usually port 465) or `none`, for a mail server on this host without a password |
+| `from` | the sender, for example `Lore <lore@example.com>` |
+| `username`, `password_file` | the sign-in, if the server needs one; the file holds the password alone |
+
+```bash
+echo 'the password' | sudo tee /etc/lore-auth-server/mail-password >/dev/null
+sudo chown lore-auth: /etc/lore-auth-server/mail-password && sudo chmod 600 /etc/lore-auth-server/mail-password
+sudo systemctl restart lore-auth-server
+sudo -u lore-auth lore-auth-server mail-test you@example.com
+```
+
+Gmail, for example, takes `smtp.gmail.com`, port 587, your address and an app password. A mistake in this section turns letters off and is written to the log; sign-in goes on working. One user can have at most 30 letters sent in an hour.
+
 ## Security notes
+
+- An invitation or password link is as good as a password until it is used: pass it on in a private message. Unknown links are throttled per client address like failed passwords.
 
 - Keep `data_dir` private: `signing-key.pem` can mint tokens for any user. Back up `auth.db` and `signing-key.pem` together.
 - Deleting `signing-key.pem` invalidates every issued token; users simply sign in again.

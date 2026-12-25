@@ -12,7 +12,9 @@ from collections import defaultdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+from . import i18n
 from .admin_api import AdminApi, Response
+from .links import LinkPages
 from .service import Authority
 
 log = logging.getLogger(__name__)
@@ -25,9 +27,9 @@ MAX_FAILURES = 5          # failed attempts per client address ...
 FAILURE_WINDOW = 300      # ... within this many seconds before throttling
 
 PAGE = """<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
+<html lang="{lang}"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Lore sign in</title>
+<title>{title}</title>
 <style>
   :root {{ color-scheme: dark; --frame: #3b3f47; --panel: #454a53; --recessed: #3f434b; --text: #f3f4f6;
           --muted: #a9b0bb; --accent: #ebc35c; --accent-hover: #f1cd70; --ink: #25272c;
@@ -53,6 +55,14 @@ PAGE = """<!doctype html>
            color: var(--ink); font: inherit; font-weight: 600; cursor: pointer; }}
   button:hover {{ background: var(--accent-hover); }}
   button:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
+  .hint {{ margin: 6px 0 0; font-size: 12px; }}
+  .label {{ margin: 0 0 4px; }}
+  .value {{ font-family: ui-monospace, Consolas, monospace; color: var(--text); background: var(--recessed);
+           border-radius: 7px; padding: 8px 12px; overflow-wrap: anywhere; user-select: all; }}
+  a.button {{ display: flex; align-items: center; justify-content: center; height: 36px; border-radius: 7px;
+             background: var(--accent); color: var(--ink); font-weight: 600; text-decoration: none; }}
+  a.button:hover {{ background: var(--accent-hover); }}
+  a.button:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
   .error {{ color: var(--bad); background: var(--bad-bg); border-radius: 7px; padding: 8px 12px; font-size: 13px;
            margin: 14px 0 0; }}
 </style></head>
@@ -104,6 +114,7 @@ def make_handler(authority: Authority):
         sys_version = ""
         # Separate from the login page throttle, so that one cannot lock users out of the other.
         admin_api = AdminApi(authority, Throttle(), Throttle())
+        links = LinkPages(authority, Throttle())
 
         def log_message(self, fmt, *args):
             log.debug("%s %s", self.client_address[0], fmt % args)
@@ -122,8 +133,15 @@ def make_handler(authority: Authority):
             self.end_headers()
             self.wfile.write(body)
 
-        def _page(self, status: int, body: str) -> None:
-            self._send(status, PAGE.format(body=body).encode(), "text/html; charset=utf-8")
+        def _page(self, status: int, body: str, lang: str = "en", title: str = "Lore sign in") -> None:
+            self._send(status, PAGE.format(body=body, lang=lang, title=title).encode(), "text/html; charset=utf-8")
+
+        def _link(self, raw: bytes | None = None) -> None:
+            """A page of an invitation or password link; `raw`: its form was sent."""
+            path, address = urlparse(self.path).path, self.client_address[0]
+            lang = i18n.language(self.headers.get("Accept-Language"))
+            answer = self.links.get(path, address, lang) if raw is None else self.links.post(path, raw, address, lang)
+            self._page(*answer, lang, "Lore")
 
         def _json(self, status: int, body: dict) -> None:
             self._send(status, json.dumps(body).encode(), "application/json", {"X-Content-Type-Options": "nosniff"})
@@ -181,7 +199,9 @@ def make_handler(authority: Authority):
             if self._admin("GET"):
                 return
             url = urlparse(self.path)
-            if url.path in JWKS_PATHS:
+            if self.links.handles(url.path):
+                self._link()
+            elif url.path in JWKS_PATHS:
                 self._send(200, jwks_body, "application/json")
             elif url.path == SIGN_IN_PATH:
                 # Lets an app check, before showing its form, that this service takes it.
@@ -214,6 +234,9 @@ def make_handler(authority: Authority):
                 return
             if urlparse(self.path).path == SIGN_IN_PATH:
                 self._sign_in()
+                return
+            if self.links.handles(urlparse(self.path).path):
+                self._link(self.rfile.read(min(int(self.headers.get("Content-Length", 0)), 8192)))
                 return
             if urlparse(self.path).path != "/login":
                 self._send(404, b"not found", "text/plain")

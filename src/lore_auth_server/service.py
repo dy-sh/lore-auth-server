@@ -17,7 +17,7 @@ from .proto import rebac_api_pb2 as rebac_pb
 from .proto import rebac_api_pb2_grpc as rebac_grpc
 from .proto import user_api_pb2 as user_pb
 from .proto import user_api_pb2_grpc as user_grpc
-from .store import ALL_REPOSITORIES, WRITE, ConflictError, Repository, Store, User
+from .store import ALL_REPOSITORIES, WRITE, ConflictError, Link, Repository, Store, User
 from .tokens import TokenError, TokenIssuer
 
 log = logging.getLogger(__name__)
@@ -113,6 +113,36 @@ class Authority:
         if repository is None or self.rules()["repositoryShare"] != "members":
             return False
         return WRITE in (self.permissions(user, repository.resource_id) or [])
+
+    def may_invite(self, user: User, repository: Repository | None = None) -> bool:
+        """Whether `user` may invite a new person: administrators always; by the rule everyone, to a
+        repository they may give access to (without `repository`: to some)."""
+        if user.is_admin:
+            return True
+        if self.rules()["userInvite"] != "everyone":
+            return False
+        return repository is None or self.may_share(user, repository)
+
+    def link_works(self, link: Link | None) -> bool:
+        """Whether a link can still be used. An invitation is worth what its author may do now: one
+        from a blocked person, or to a repository they no longer share, does nothing."""
+        if link is None or not link.open:
+            return False
+        if link.kind == "password":
+            user = self.store.get_user(link.user or "")
+            return user is not None and not user.disabled
+        repository = None
+        if link.resource_id and link.resource_id != ALL_REPOSITORIES:
+            repository = self.store.get_repository(link.resource_id)
+            if repository is None:
+                return False
+        if link.created_by is None:
+            return True
+        author = self.store.get_user(link.created_by)
+        if author is None or author.disabled:
+            return False
+        return author.is_admin or (repository is not None and not link.is_admin and not link.push_protected
+                                   and self.may_invite(author, repository))
 
     def refusal(self, rule: str, who: str, action: str) -> str:
         """Why `rule` refuses `action`; a hidden rule is not told."""

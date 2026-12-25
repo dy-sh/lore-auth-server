@@ -9,6 +9,7 @@ Lore Server has no user accounts of its own. It verifies JWTs and delegates sign
 - **Browser sign-in.** `lore auth login` (and GUI clients built on the Lore client library, such as Anchorpoint for Lore) opens a login page, the user enters a username and password, and the client continues on its own.
 - **Per-repository access.** Grant users access to specific repositories or to all of them. Repository creators get access to their own repositories automatically.
 - **Administrators.** Admins can access, delete and manage every repository.
+- **Invitations.** A one-time link lets a new person choose their own user name and password, and replaces a forgotten password. The service can mail it, or you send it in a messenger.
 - **API keys** for scripts and CI: `lore auth login --token-type api-key --token <key>`.
 - **Remote administration (optional).** An HTTPS JSON [admin API](docs/admin-api.md) lets GUI clients manage users, access and API keys. Only administrators can use it.
 - **Works with `lore://` (QUIC).** Clients get proper access tokens, so the fast QUIC transport keeps working.

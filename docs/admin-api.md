@@ -9,7 +9,7 @@ An open HTTPS JSON protocol for managing the users and repository access of a Lo
 - [Discovery](#discovery)
 - [Authentication](#authentication)
 - [Errors](#errors)
-- [Endpoints](#endpoints): [me](#get-me), [users](#users), [grants](#grants), [repositories](#repositories), [API keys](#api-keys), [servers](#servers), [rules](#rules), [server information](#server-information)
+- [Endpoints](#endpoints): [me](#get-me), [users](#users), [grants](#grants), [repositories](#repositories), [API keys](#api-keys), [servers](#servers), [rules](#rules), [invitations](#invitations), [password links](#password-links), [server information](#server-information)
 - [Versioning](#versioning)
 - [Security considerations](#security-considerations)
 - [Notes on lore-auth-server](#notes-on-lore-auth-server)
@@ -94,6 +94,9 @@ Content-Type: application/json
 | `rules` | `GET /rules`, `PATCH /rules` |
 | `rule-visibility` | Rules can be hidden from users, and `GET /rules` says what the caller may do, see [Rules](#rules). |
 | `server-info` | `GET /server` |
+| `invitations` | `GET`, `POST /invitations`, `POST /invitations/{id}/renew`, `DELETE /invitations/{id}`, see [Invitations](#invitations). |
+| `password-links` | `POST /users/{name}/password-link`, see [Password links](#password-links). |
+| `email` | Users carry `email` for administrators, which `POST /users` and `PATCH /users/{name}` set (`""` removes it). |
 | `password-change` | `PUT /me/password`: every user changes their own password. |
 | `admin-visibility` | Users carry `visibleToUsers`, which `PATCH /users/{name}` changes, see [Users](#users). |
 
@@ -581,6 +584,7 @@ What users who aren't administrators may do. Administrators may always do everyt
 | `repositoryCreate` | `everyone`, `admins` | who creates repositories |
 | `repositoryShare` | `creator`, `members`, `admins` | who gives access to a repository: its creator and administrators; also every user who may write to it; or administrators only |
 | `repositoryManage` | `creator`, `admins` | who deletes and renames a repository |
+| `userInvite` | `everyone`, `admins` | who invites new people; with `everyone`, users only to a repository they may share |
 
 With `members`, a user who may write to the repository can add a grant or raise one from `read` to `write`. Removing a grant, narrowing it and `pushProtected` stay with the creator and administrators.
 
@@ -602,7 +606,7 @@ Available to every signed-in user, so that a client doesn't offer what will be r
 |---|---|
 | `rules` | the rules with their values; a hidden rule is there only for administrators |
 | `hidden` | only for administrators: the rules users are not told about |
-| `can` | what the caller may do, whether or not they see the rule: `create` repositories and, with `repository`, `share` it (give access), `unshare` it (take access away or narrow it) and `manage` it (rename and delete) |
+| `can` | what the caller may do, whether or not they see the rule: `create` repositories, `invite` new people (with `repository`: to it) and, with `repository`, `share` it (give access), `unshare` it (take access away or narrow it) and `manage` it (rename and delete) |
 
 `hidden`, `can` and the `repository` parameter come with the feature `rule-visibility`. A client decides by `can` where it is present, and MUST NOT guess the value of a rule it wasn't given.
 
@@ -617,6 +621,53 @@ PATCH /api/v1/rules
 ```
 
 `hidden`, when given, replaces the whole list of hidden rules.
+
+### Invitations
+
+An invitation is a one-time link to a page of the service, where a person chooses a user name and a password and gets the access the invitation names.
+
+#### POST /invitations
+
+For administrators, and by the rule `userInvite` for users, who must name a repository they may share. All fields are optional.
+
+| Field | Meaning |
+|---|---|
+| `repository` | name, ID or `*` (administrators) of what the person gets access to |
+| `access`, `pushProtected` | as in [Grants](#grants); `pushProtected` for administrators only |
+| `admin` | the person becomes an administrator; for administrators only |
+| `displayName`, `email` | what is known of the person; the address becomes theirs |
+| `send`, `language` | mail the link to `email`, in this language (`en` by default) |
+| `server` | the Lore server's address, shown on the last page |
+| `appLink` | a link of the client application, a button on the last page; it must start with `rovalt://open?` |
+
+```json
+{
+  "id": "3f2a9c01b7de", "email": "", "displayName": "", "admin": false,
+  "repository": "0198f3c2a1b47c55a0e2d4f6b8c9e012", "repositoryName": "my-game", "access": "write", "pushProtected": false,
+  "invitedBy": "alice", "createdAt": "2026-12-25T20:00:00Z", "expiresAt": "2027-01-01T20:00:00Z", "works": true,
+  "url": "https://lore.example.com:41343/invite/…", "sent": false, "mailError": null
+}
+```
+
+`url` is in this answer only: the server keeps a digest. When the letter could not be sent, `sent` is `false`, `mailError` says why in English, and the link works all the same.
+
+#### GET /invitations
+
+`{"invitations": […], "mail": true}`: the invitations nobody has used, also expired ones; every one for administrators, their own for others. `mail` says whether the service can send letters. `works` is `false` when the link expired or its author may no longer invite there.
+
+#### POST /invitations/{id}/renew
+
+The same invitation with a new link, `id` and term; the earlier link stops working. Takes `send` and `language`, answers like `POST /invitations`.
+
+#### DELETE /invitations/{id}
+
+Withdraws it: `204`.
+
+### Password links
+
+#### POST /users/{name}/password-link
+
+A one-time link with which the user sets a new password; for administrators. The old password works until then. Takes `send` and `language` (the letter goes to the user's `email`) and answers `201` with `url`, `expiresAt`, `sent` and `mailError`. A new link replaces the earlier one.
 
 ### Server information
 

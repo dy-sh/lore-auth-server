@@ -37,3 +37,18 @@ login_session_ttl_minutes = 10
 [policy]
 # Who may create repositories: "everyone" (any signed-in user) or "admins".
 repository_create = "everyone"
+
+[links]
+# How long an invitation and a link to set a new password work.
+invitation_ttl_days = 7
+password_link_ttl_hours = 24
+
+# Optional: a mail server to deliver these links. Without it, links are copied and passed on by hand.
+# Try it with: lore-auth-server mail-test you@example.com
+#[mail]
+#host = "smtp.example.com"
+#port = 587
+#security = "starttls"      # "starttls", "tls" (usually port 465) or "none" (a mail server on this host)
+#from = "Lore <lore@example.com>"
+#username = "lore@example.com"
+#password_file = "/etc/lore-auth-server/mail-password"

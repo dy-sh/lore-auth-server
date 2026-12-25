@@ -197,13 +197,14 @@ def _number(version: str) -> tuple[int, ...]:
 
 
 def write_config(config: Config, path: Path) -> None:
-    """The configuration as a file every version reads."""
+    """The configuration as a file every version reads. Without the mail server: a copy sends no letters."""
     sections = {
         "server": ("public_grpc_url", "public_web_url", "grpc_listen", "web_listen", "tls_cert", "tls_key", "admin_api", "data_dir"),
         "tokens": ("audience", "issuer", "user_token_ttl_hours", "access_token_ttl_minutes", "login_session_ttl_minutes"),
         "policy": ("repository_create",),
+        "links": ("invitation_ttl_days", "password_link_ttl_hours"),
     }
-    if {f.name for f in fields(Config)} != {name for names in sections.values() for name in names}:
+    if {f.name for f in fields(Config)} - {"mail", "mail_problem"} != {name for names in sections.values() for name in names}:
         raise UpdateError("a setting is missing from the configuration made for the check")
     text = ""
     for section, names in sections.items():

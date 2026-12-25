@@ -12,6 +12,13 @@ lore-auth user show-admin alice             # list this administrator to every u
 lore-auth user remove alice
 lore-auth user list
 
+lore-auth user password-link alice          # one-time link to set a new password
+
+lore-auth invite create my-game             # one-time link: the person makes the account themselves
+lore-auth invite create my-game --read-only
+lore-auth invite list
+lore-auth invite remove 3f2a9c01b7de
+
 lore-auth grant alice my-game               # by repository name
 lore-auth grant alice 0198f3c2a1b47c55a0e2d4f6b8c9e012   # by ID
 lore-auth grant alice '*'                   # every repository, including future ones
@@ -38,6 +45,18 @@ Administrators can also do all of this remotely, from a GUI client, through the 
 
 A user who isn't an administrator sees administrators in the list of people only where they work together (an administrator who created a repository the user can use or has a grant to it), so administrators don't crowd every list. `user show-admin` lists an administrator to everyone, so that anyone can share a repository with them; `user hide-admin` undoes it.
 
+## Invitations and password links
+
+There are three ways to give someone an account:
+
+1. **A link.** An administrator makes an invitation in a GUI client or with `invite create` and passes the link on in any messenger. The person opens it, chooses a user name and a password, and has the access the invitation names.
+2. **A user name and a password** you choose yourself: `user add`.
+3. **A letter** with the same link, sent by this service. It needs a mail server, see [Mail](configuration.md#mail).
+
+A link works once, for 7 days (`invitation_ttl_days`). Opening it does not use it up, so previews in messengers are harmless. Only a digest of it is kept: a lost link cannot be shown again, but an invitation can be renewed, which replaces the link. An invitation is worth what its author may do at that moment: one from a blocked person, or to a repository they may no longer share, does nothing.
+
+A forgotten password is replaced with a link too: `user password-link`, or from a GUI client. It works once, for 24 hours (`password_link_ttl_hours`), and the old password works until a new one is set.
+
 ## Access rules
 
 | Who | Access |
@@ -51,13 +70,14 @@ A user who isn't an administrator sees administrators in the list of people only
 
 ### Rules
 
-Three rules say what people who aren't administrators may do. Administrators may always do everything.
+These rules say what people who aren't administrators may do. Administrators may always do everything.
 
 | Rule | Values | |
 |---|---|---|
 | `repositoryCreate` | `everyone` (default), `admins` | who creates repositories |
 | `repositoryShare` | `creator` (default), `members`, `admins` | who gives access to a repository: its creator and administrators; also everyone who may write to it; or administrators only. With `members`, they only add: taking access away, narrowing it and pushes to protected branches stay with the creator and administrators |
 | `repositoryManage` | `creator` (default), `admins` | who deletes and renames a repository |
+| `userInvite` | `everyone`, `admins` (default) | who invites new people. With `everyone`, a user invites only to a repository they may give access to, never as an administrator, and sees only their own invitations |
 
 ```bash
 lore-auth rules list

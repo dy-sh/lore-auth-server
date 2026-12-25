@@ -15,10 +15,10 @@ from pathlib import Path
 
 import grpc
 
-from . import __version__
+from . import __version__, mail
 from .config import DEFAULT_CONFIG_PATH, Config, load_config
 from .service import Authority, add_services
-from .store import MIN_PASSWORD_LENGTH, RULES, Store
+from .store import MIN_PASSWORD_LENGTH, RULES, NotFoundError, Store
 from .tokens import TokenIssuer
 from .web import start_web_server
 
@@ -30,6 +30,8 @@ def _jwks_path(config: Config) -> Path:
 
 
 def serve(config: Config) -> None:
+    if config.mail_problem:
+        log.error("no letters will be sent: %s", config.mail_problem)
     store = Store(config.db_path)
     issuer = TokenIssuer(config)
     authority = Authority(config, store, issuer)
@@ -116,6 +118,16 @@ def build_parser() -> argparse.ArgumentParser:
                             ("hide-admin", "list an administrator only where they work")):
         user.add_parser(name, help=help_text).add_argument("name")
     user.add_parser("list", help="list users and their grants")
+    user.add_parser("password-link", help="print a one-time link to set a new password").add_argument("name")
+
+    invite = sub.add_parser("invite", help="one-time links with which people make their accounts").add_subparsers(dest="action", required=True)
+    inew = invite.add_parser("create", help="print a new invitation link")
+    inew.add_argument("repository", nargs="?", help="repository name, 32-character ID, or * for all repositories")
+    inew.add_argument("--read-only", action="store_true")
+    inew.add_argument("--admin", action="store_true", help="the invited person becomes an administrator")
+    invite.add_parser("list", help="list the invitations nobody has used")
+    invite.add_parser("remove", help="withdraw an invitation").add_argument("id")
+    sub.add_parser("mail-test", help="send a letter to try the mail settings").add_argument("address")
 
     grant = sub.add_parser("grant", help="give a user access to a repository, or change it")
     grant.add_argument("user")
@@ -199,6 +211,11 @@ def _admin_command(args, store: Store, config: Config) -> None:
         elif args.action == "passwd":
             store.set_password(args.name, _read_password(args))
             print("password changed")
+        elif args.action == "password-link":
+            if store.get_user(args.name) is None:
+                raise NotFoundError(f"no such user: {args.name}")
+            _, token = store.create_link("password", config.password_link_ttl_hours * 3600, user_name=args.name)
+            print(f"{config.public_web_url}/password/{token}")
         elif args.action == "remove":
             store.remove_user(args.name)
             print(f"user {args.name} removed")
@@ -222,6 +239,28 @@ def _admin_command(args, store: Store, config: Config) -> None:
                     for g in store.grant_details(u.name)
                 ]
                 print(f"{u.name:<20} {flags:<16} {', '.join(grants) or '-'}")
+    elif args.cmd == "invite":
+        if args.action == "create":
+            resource = store.resolve_repository(args.repository) if args.repository else ""
+            _, token = store.create_link("invite", config.invitation_ttl_days * 86400, resource_id=resource,
+                                         access="read" if args.read_only else "write", is_admin=int(args.admin))
+            print(f"{config.public_web_url}/invite/{token}")
+        elif args.action == "list":
+            names = {r.resource_id: r.name for r in store.list_repositories()}
+            for i in store.invitations():
+                state = "waits" if i.open else "expired"
+                print(f"{i.id}  {state:<8} by {i.created_by or '-':<16} {names.get(i.resource_id, i.resource_id) or '-':<24} {i.email}")
+        elif args.action == "remove":
+            store.remove_invitation(args.id)
+            print("done")
+    elif args.cmd == "mail-test":
+        if config.mail is None:
+            raise SystemExit(f"error: {config.mail_problem or 'no [mail] section in the configuration'}")
+        try:
+            mail.send(config.mail, args.address, "Lore sign-in service", "Letters from this service arrive.\n")
+        except mail.MailError as e:
+            raise SystemExit(f"error: {e}") from None
+        print(f"sent to {args.address}")
     elif args.cmd in ("grant", "revoke"):
         resource = store.resolve_repository(args.repository)
         if args.cmd == "grant":

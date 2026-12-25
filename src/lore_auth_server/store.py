@@ -69,16 +69,36 @@ CREATE TABLE IF NOT EXISTS api_keys (
     label      TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS links (
+    token_hash     TEXT PRIMARY KEY,
+    kind           TEXT NOT NULL,
+    created_by     TEXT REFERENCES users(name) ON DELETE CASCADE,
+    user_name      TEXT REFERENCES users(name) ON DELETE CASCADE,
+    email          TEXT NOT NULL DEFAULT '',
+    display_name   TEXT NOT NULL DEFAULT '',
+    is_admin       INTEGER NOT NULL DEFAULT 0,
+    resource_id    TEXT NOT NULL DEFAULT '',
+    access         TEXT NOT NULL DEFAULT 'write',
+    push_protected INTEGER NOT NULL DEFAULT 0,
+    server         TEXT NOT NULL DEFAULT '',
+    app_link       TEXT NOT NULL DEFAULT '',
+    created_at     INTEGER NOT NULL,
+    expires_at     INTEGER NOT NULL,
+    used_at        INTEGER
+);
 """
 
-# Rules of the service an administrator can change, with their values; the first one is the default,
-# the last one the strictest. "creator" means the repository's creator and administrators; "members"
+# Rules of the service an administrator can change, with their values from the loosest to the
+# strictest; the first one is the default unless RULE_DEFAULTS has another. "creator" means the repository's creator and administrators; "members"
 # also everyone who may write to it.
 RULES = {
     "repositoryCreate": ("everyone", "admins"),
     "repositoryShare": ("creator", "members", "admins"),
     "repositoryManage": ("creator", "admins"),
+    # Who invites new people: "everyone" only to a repository they may give access to.
+    "userInvite": ("everyone", "admins"),
 }
+RULE_DEFAULTS = {"userInvite": "admins"}
 
 # scrypt parameters: about 16 MiB of memory per hash.
 _SCRYPT_N, _SCRYPT_R, _SCRYPT_P = 2**14, 8, 1
@@ -149,6 +169,34 @@ class User:
     disabled: bool
     # An administrator listed to every user, who may then share repositories with them.
     visible_to_users: bool = False
+    # Where password links are sent; shown to administrators and the user only.
+    email: str = ""
+
+
+@dataclass
+class Link:
+    """A one-time link: an invitation (`invite`) or a new password (`password`) for `user`.
+    Only a digest of its secret is kept, so a lost link is replaced, not shown again."""
+
+    id: str
+    kind: str
+    created_by: str | None  # None: made with the command line on the server's host
+    user: str | None
+    email: str
+    display_name: str
+    is_admin: bool
+    resource_id: str
+    access: str
+    push_protected: bool
+    server: str
+    app_link: str
+    created_at: int
+    expires_at: int
+    used: bool
+
+    @property
+    def open(self) -> bool:
+        return not self.used and self.expires_at > time.time()
 
 
 @dataclass
@@ -201,6 +249,8 @@ class Store:
             user_columns = {r[1] for r in self._db.execute("PRAGMA table_info(users)").fetchall()}
             if "visible_to_users" not in user_columns:
                 self._db.execute("ALTER TABLE users ADD COLUMN visible_to_users INTEGER NOT NULL DEFAULT 0")
+            if "email" not in user_columns:
+                self._db.execute("ALTER TABLE users ADD COLUMN email TEXT NOT NULL DEFAULT ''")
 
     def close(self) -> None:
         with self._lock:
@@ -227,11 +277,12 @@ class Store:
             (name, display_name or name, hash_password(password), int(is_admin), int(time.time())),
         )
 
-    _USER_COLUMNS = "name, display_name, is_admin, disabled, visible_to_users"
+    _USER_COLUMNS = "name, display_name, is_admin, disabled, visible_to_users, email"
 
     @staticmethod
     def _user(r: sqlite3.Row) -> User:
-        return User(r["name"], r["display_name"], bool(r["is_admin"]), bool(r["disabled"]), bool(r["visible_to_users"]))
+        return User(r["name"], r["display_name"], bool(r["is_admin"]), bool(r["disabled"]),
+                    bool(r["visible_to_users"]), r["email"])
 
     def get_user(self, name: str) -> User | None:
         rows = self._query(f"SELECT {self._USER_COLUMNS} FROM users WHERE name = ?", (name,))
@@ -252,6 +303,11 @@ class Store:
     def set_password(self, name: str, password: str) -> None:
         _check_password(password)
         if not self._execute("UPDATE users SET password_hash = ? WHERE name = ?", (hash_password(password), name)):
+            raise NotFoundError(f"no such user: {name}")
+        self._execute("DELETE FROM links WHERE kind = 'password' AND user_name = ?", (name,))
+
+    def set_email(self, name: str, email: str) -> None:
+        if not self._execute("UPDATE users SET email = ? WHERE name = ?", (email, name)):
             raise NotFoundError(f"no such user: {name}")
 
     def set_display_name(self, name: str, display_name: str) -> None:
@@ -389,7 +445,7 @@ class Store:
         result = {}
         for name, values in RULES.items():
             # A value this version does not know (set by a newer one) is not guessed at: the strictest applies.
-            value = stored.get(f"rule.{name}", (defaults or {}).get(name, values[0]))
+            value = stored.get(f"rule.{name}", (defaults or {}).get(name, RULE_DEFAULTS.get(name, values[0])))
             result[name] = value if value in values else values[-1]
         return result
 
@@ -429,6 +485,108 @@ class Store:
             "ON CONFLICT(name) DO UPDATE SET value = excluded.value",
             (" ".join(sorted({*names, *kept})),),
         )
+
+    # One-time links
+
+    _LINK_COLUMNS = ("kind", "created_by", "user_name", "email", "display_name", "is_admin", "resource_id", "access",
+                     "push_protected", "server", "app_link")
+
+    @staticmethod
+    def _link(r: sqlite3.Row) -> Link:
+        return Link(r["token_hash"][:12], r["kind"], r["created_by"], r["user_name"], r["email"], r["display_name"],
+                    bool(r["is_admin"]), r["resource_id"], r["access"], bool(r["push_protected"]), r["server"],
+                    r["app_link"], r["created_at"], r["expires_at"], r["used_at"] is not None)
+
+    def create_link(self, kind: str, ttl_seconds: int, **fields) -> tuple[Link, str]:
+        """A new link and its secret, which is not kept. A new password link replaces the user's earlier ones."""
+        now, token = int(time.time()), secrets.token_urlsafe(32)
+        values = {"access": WRITE, **fields, "kind": kind}
+        columns = [c for c in self._LINK_COLUMNS if c in values]
+        with self._lock:
+            # Long gone ones, used or not.
+            self._db.execute("DELETE FROM links WHERE expires_at < ?", (now - 30 * 86400,))
+            if kind == "password":
+                self._db.execute("DELETE FROM links WHERE kind = 'password' AND user_name = ?", (fields["user_name"],))
+            self._db.execute(
+                f"INSERT INTO links (token_hash, created_at, expires_at, {', '.join(columns)}) "
+                f"VALUES (?, ?, ?, {', '.join('?' * len(columns))})",
+                (_hash_api_key(token), now, now + ttl_seconds, *(values[c] for c in columns)),
+            )
+        found = self.find_link(token)
+        assert found is not None
+        return found, token
+
+    def find_link(self, token: str) -> Link | None:
+        rows = self._query("SELECT * FROM links WHERE token_hash = ?", (_hash_api_key(token),))
+        return self._link(rows[0]) if rows else None
+
+    def invitations(self, created_by: str | None = None) -> list[Link]:
+        """Invitations nobody has used yet, also the expired ones; of one user or of everyone."""
+        rows = self._query(
+            "SELECT * FROM links WHERE kind = 'invite' AND used_at IS NULL AND (?1 IS NULL OR created_by = ?1) "
+            "ORDER BY created_at DESC, token_hash", (created_by,))
+        return [self._link(r) for r in rows]
+
+    def renew_invitation(self, link_id: str, ttl_seconds: int) -> tuple[Link, str]:
+        """The same invitation with a new secret and term; the earlier link stops working."""
+        now, token = int(time.time()), secrets.token_urlsafe(32)
+        renewed = self._execute(
+            "UPDATE links SET token_hash = ?, created_at = ?, expires_at = ? "
+            "WHERE substr(token_hash, 1, 12) = ? AND kind = 'invite' AND used_at IS NULL",
+            (_hash_api_key(token), now, now + ttl_seconds, link_id),
+        )
+        found = self.find_link(token) if renewed else None
+        if found is None:
+            raise NotFoundError(f"no such invitation: {link_id}")
+        return found, token
+
+    def remove_invitation(self, link_id: str) -> None:
+        if not self._execute(
+            "DELETE FROM links WHERE substr(token_hash, 1, 12) = ? AND kind = 'invite' AND used_at IS NULL", (link_id,)
+        ):
+            raise NotFoundError(f"no such invitation: {link_id}")
+
+    def accept_invitation(self, token: str, name: str, password: str, display_name: str = "") -> bool:
+        """Creates the invited person with their access, all or nothing; False when the link no longer works."""
+        if not USER_NAME_RE.match(name):
+            raise ValueError("user name may contain letters, digits and _ . @ - (max 64 chars)")
+        _check_password(password)
+        hashed, now = hash_password(password), int(time.time())
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                rows = self._db.execute(
+                    "UPDATE links SET used_at = ? WHERE token_hash = ? AND kind = 'invite' AND used_at IS NULL "
+                    "AND expires_at > ? RETURNING *", (now, _hash_api_key(token), now)).fetchall()
+                if rows:
+                    link = self._link(rows[0])
+                    if self._db.execute("SELECT 1 FROM users WHERE lower(name) = lower(?)", (name,)).fetchone():
+                        raise ConflictError(f"user {name} already exists")
+                    self._db.execute(
+                        "INSERT INTO users (name, display_name, password_hash, is_admin, email, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                        (name, display_name or link.display_name or name, hashed, int(link.is_admin), link.email, now))
+                    if link.resource_id and not link.is_admin:
+                        self._db.execute(
+                            "INSERT INTO grants (user_name, resource_id, access, push_protected) VALUES (?, ?, ?, ?)",
+                            (name, link.resource_id, link.access, int(link.push_protected)))
+                self._db.execute("COMMIT")
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
+        return bool(rows)
+
+    def accept_password(self, token: str, password: str) -> str | None:
+        """Sets the new password of the link's user, whose name it returns; None when the link no longer works."""
+        _check_password(password)
+        now = int(time.time())
+        with self._lock:
+            rows = self._db.execute(
+                "UPDATE links SET used_at = ? WHERE token_hash = ? AND kind = 'password' AND used_at IS NULL "
+                "AND expires_at > ? RETURNING user_name", (now, _hash_api_key(token), now)).fetchall()
+        if not rows:
+            return None
+        self.set_password(rows[0]["user_name"], password)
+        return rows[0]["user_name"]
 
     # API keys
 

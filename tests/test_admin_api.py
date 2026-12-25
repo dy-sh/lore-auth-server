@@ -109,7 +109,7 @@ class AdminApiTest(unittest.TestCase):
             {"protocol": "lore-admin", "version": 1, "base": "/api/v1",
              "features": ["users", "grants", "grant-access", "repositories", "api-keys", "servers",
                           "password-change", "admin-visibility",
-                         "rules", "rule-visibility", "server-info"]},
+                         "rules", "rule-visibility", "server-info", "invitations", "password-links", "email"]},
         )
         self.assertError(self.call("POST", "/.well-known/lore-admin", body={}), 405, "method_not_allowed")
 
@@ -206,7 +206,7 @@ class AdminApiTest(unittest.TestCase):
 
     def test_non_admin_is_forbidden_except_sharing_own(self):
         status, body, _ = self.call("GET", "/api/v1/me", self.alice)
-        self.assertEqual((status, body), (200, {"name": "alice", "displayName": "alice", "admin": False}))
+        self.assertEqual((status, body), (200, {"name": "alice", "displayName": "alice", "admin": False, "email": ""}))
         requests = [
             ("POST", "/api/v1/users", {"name": "eve", "password": "eve-password", "admin": True}),
             ("PATCH", "/api/v1/users/alice", {"admin": True}),
@@ -334,7 +334,7 @@ class AdminApiTest(unittest.TestCase):
 
     def test_me(self):
         status, body, _ = self.call("GET", "/api/v1/me", self.root)
-        self.assertEqual((status, body), (200, {"name": "root", "displayName": "Root", "admin": True}))
+        self.assertEqual((status, body), (200, {"name": "root", "displayName": "Root", "admin": True, "email": ""}))
 
     def test_users(self):
         status, body, _ = self.call("GET", "/api/v1/users", self.root)
@@ -342,16 +342,16 @@ class AdminApiTest(unittest.TestCase):
         self.assertEqual(
             body["users"],
             [
-                {"name": "alice", "displayName": "alice", "admin": False, "disabled": False, "visibleToUsers": False},
-                {"name": "bob", "displayName": "bob", "admin": False, "disabled": False, "visibleToUsers": False},
-                {"name": "root", "displayName": "Root", "admin": True, "disabled": False, "visibleToUsers": False},
+                {"name": "alice", "displayName": "alice", "admin": False, "disabled": False, "visibleToUsers": False, "email": ""},
+                {"name": "bob", "displayName": "bob", "admin": False, "disabled": False, "visibleToUsers": False, "email": ""},
+                {"name": "root", "displayName": "Root", "admin": True, "disabled": False, "visibleToUsers": False, "email": ""},
             ],
         )
 
         created = {"name": "carol", "password": "carol-password", "displayName": " Carol Smith "}
         status, body, _ = self.call("POST", "/api/v1/users", self.root, created)
         self.assertEqual(status, 201)
-        self.assertEqual(body, {"name": "carol", "displayName": "Carol Smith", "admin": False, "disabled": False, "visibleToUsers": False})
+        self.assertEqual(body, {"name": "carol", "displayName": "Carol Smith", "admin": False, "disabled": False, "visibleToUsers": False, "email": ""})
         self.assertIsNotNone(self.store.check_password("carol", "carol-password"))
         status, body, _ = self.call("POST", "/api/v1/users", self.root,
                                     {"name": "dave", "password": "dave-password", "admin": True})
@@ -374,9 +374,9 @@ class AdminApiTest(unittest.TestCase):
         self.assertIsNone(self.store.get_user("erin"))
 
         status, body, _ = self.call("PATCH", "/api/v1/users/carol", self.root,
-                                    {"displayName": "Carol S.", "admin": True, "disabled": True, "visibleToUsers": False})
+                                    {"displayName": "Carol S.", "admin": True, "disabled": True, "visibleToUsers": False, "email": ""})
         self.assertEqual(status, 200)
-        self.assertEqual(body, {"name": "carol", "displayName": "Carol S.", "admin": True, "disabled": True, "visibleToUsers": False})
+        self.assertEqual(body, {"name": "carol", "displayName": "Carol S.", "admin": True, "disabled": True, "visibleToUsers": False, "email": ""})
         self.assertIsNone(self.store.check_password("carol", "carol-password"))  # disabled
         status, body, _ = self.call("PATCH", "/api/v1/users/carol", self.root, {"disabled": False, "displayName": ""})
         self.assertEqual((status, body["disabled"], body["displayName"]), (200, False, "carol"))
