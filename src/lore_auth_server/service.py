@@ -223,6 +223,10 @@ class Authority:
 
     def user_from_context(self, context: grpc.ServicerContext) -> User:
         """The user behind the request's `authorization` header, or abort UNAUTHENTICATED."""
+        return self.sign_in_from_context(context)[0]
+
+    def sign_in_from_context(self, context: grpc.ServicerContext) -> tuple[User, str]:
+        """As `user_from_context`, with the ID of the API key the sign-in was made with, if any."""
         header = dict(context.invocation_metadata()).get("authorization", "")
         token = header[7:] if header.lower().startswith("bearer ") else header
         if not token:
@@ -234,7 +238,7 @@ class Authority:
         user = self.user_of(claims)
         if user is None or user.disabled:
             context.abort(grpc.StatusCode.UNAUTHENTICATED, "unknown or disabled user, or this sign-in was ended")
-        return user
+        return user, str(claims.get("key", ""))
 
     def member_from_context(self, context: grpc.ServicerContext) -> User:
         """As `user_from_context`, but not a guest: they see the names in the history, and look nobody up."""
@@ -300,7 +304,7 @@ class UrcAuthApi(pb_grpc.UrcAuthApiServicer):
     # that lists the repositories it may access; loreserver checks that list.
 
     def ExchangeUserTokenForMultiresourceToken(self, request, context):
-        user = self.a.user_from_context(context)
+        user, key_id = self.a.sign_in_from_context(context)
         resources = []
         for resource_id in request.resource_id:
             actions = self.a.permissions(user, resource_id)
@@ -308,7 +312,7 @@ class UrcAuthApi(pb_grpc.UrcAuthApiServicer):
                 resources.append({"resource_id": resource_id, "permission": actions})
         if not resources:
             context.abort(grpc.StatusCode.PERMISSION_DENIED, "no access to the requested repositories")
-        token, expires_at = self.a.issuer.access_token(user, resources)
+        token, expires_at = self.a.issuer.access_token(user, resources, key_id)
         return pb.ExchangeUserTokenForMultiresourceTokenResponse(
             token=pb.UserToken(user_token=token, expires_at=expires_at, user_id=user.name, user_name=user.display_name)
         )

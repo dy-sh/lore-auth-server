@@ -8,6 +8,7 @@ from pathlib import Path
 import grpc
 
 from lore_auth_server.proto import auth_api_pb2 as pb
+from lore_auth_server.proto import user_api_pb2 as user_pb
 from lore_auth_server.store import Store
 from tests.test_admin_api import REPO_A, AdminApiTest
 from tests.test_flow import FlowTest, bearer
@@ -75,6 +76,28 @@ class SignOutFlowTest(FlowTest):
         self.store.revoke_api_keys("root")
         self.refused(machine)
         self.repositories(person)
+
+    def test_repository_token_names_people_until_its_sign_in_ends(self):
+        self.store.add_user("dave", "dave-password", "Dave")
+        self.store.grant("dave", REPO_A)
+        key = self.store.create_api_key("dave", "build")
+        machine = self.auth.ExchangeAPIKeyForUserToken(pb.ExchangeAPIKeyForUserTokenRequest(api_key=key)).user_token.user_token
+        person = self.browser_login("dave", "dave-password").user_token
+
+        def access(token):
+            return self.auth.ExchangeUserTokenForMultiresourceToken(
+                pb.ExchangeUserTokenForMultiresourceTokenRequest(resource_id=[REPO_A]), metadata=bearer(token)).token.user_token
+
+        def names(token):
+            answer = self.users.UserGet(user_pb.UserGetRequest(id=["dave"]), metadata=bearer(token))
+            return [u.display_name for u in answer.user]
+
+        by_key, by_password = access(machine), access(person)
+        self.assertEqual((names(by_key), names(by_password)), (["Dave"], ["Dave"]))
+        self.store.revoke_api_keys("dave")
+        self.assertEqual(names(by_password), ["Dave"])
+        with self.assertRaises(grpc.RpcError):
+            names(by_key)
 
     def test_new_password_ends_the_sign_in(self):
         self.store.add_user("carol", "carol-password")
