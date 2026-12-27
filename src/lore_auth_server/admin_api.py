@@ -12,7 +12,7 @@ import re
 import sqlite3
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from email.message import Message
 from typing import Any, BinaryIO, Protocol
@@ -605,10 +605,12 @@ class AdminApi:
         body = _fields(call.body, {}, {"send": bool, "language": str})
         link = self._own_invitation(call)
         self._check_delivery(body, link.email)
-        link, token = self.store.renew_invitation(link.id, self.a.config.invitation_ttl_days * 86400)
-        self._audit(call, "renewed the invitation of %s", link.email or "a person")
-        if not self.a.link_works(link):
+        ttl = self.a.config.invitation_ttl_days * 86400
+        # Asked before anything changes: a refusal leaves the invitation as it was.
+        if not self.a.link_works(replace(link, expires_at=int(time.time()) + ttl)):
             raise ApiError(409, "conflict", "this invitation no longer works: its author may not invite there any more")
+        link, token = self.store.renew_invitation(link.id, ttl)
+        self._audit(call, "renewed the invitation of %s", link.email or "a person")
         answer = self._deliver(call, link, token, link.email, body)
         return Response(200, {**self._invitation_json(link, self._repository_names()), **answer})
 

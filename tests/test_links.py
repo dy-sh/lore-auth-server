@@ -101,6 +101,13 @@ class LinksTest(Api):
         self.assertEqual(self.page(renewed["url"])[0], 410)
         self.assertEqual(self.call("DELETE", f"{INVITATIONS}/{renewed['id']}", self.root)[0], 404)
 
+    def test_a_refused_renewal_changes_nothing(self):
+        self.store.set_rules({"userInvite": "everyone"})
+        body = self.invite(self.alice, repository="game")[1]
+        self.store.set_rules({"userInvite": "admins"})
+        self.assertEqual(self.call("POST", f"{INVITATIONS}/{body['id']}/renew", self.root, {})[0], 409)
+        self.assertEqual([i.id for i in self.store.invitations()], [body["id"]])
+
     def test_who_may_invite(self):
         self.assertEqual(self.invite(self.alice, repository="game")[0], 403)
         self.store.set_rules({"userInvite": "everyone"})
