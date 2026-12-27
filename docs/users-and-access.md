@@ -7,6 +7,7 @@ lore-auth user add alice                    # asks for a password
 lore-auth user add bob --display-name "Bob Smith"
 lore-auth user passwd alice
 lore-auth user disable alice                # block sign-in, keep grants
+lore-auth user sign-out alice               # end every sign-in, keep the password
 lore-auth user make-admin alice
 lore-auth user show-admin alice             # list this administrator to every user
 lore-auth user remove alice
@@ -38,6 +39,18 @@ lore-auth server remove lore://lore.example.com:41344
 If you run a Lore server per project, list every server with `lore-auth server add`: after one sign-in, clients find the repositories of all of them (`GET /servers` in the admin API, available to every user).
 
 Changes apply immediately: no token reissue is needed. A user who already has an access token for a repository keeps it until it expires (`access_token_ttl_minutes`, 60 by default).
+
+## Ending access
+
+| What you do | What ends at once | What stays |
+|---|---|---|
+| `user passwd` | every sign-in of the user | grants, API keys and what was signed in with them later |
+| `user sign-out` | every sign-in of the user, also of machines with a key | the password, keys, grants |
+| `apikey revoke` | the keys and the sign-ins made with them | the user's other sign-ins |
+| `user disable` | every sign-in; `enable` does not bring them back | the password, keys, grants |
+| `user remove` | the account, its grants, keys and sign-ins | repositories they created: they lose their creator, and administrators manage them |
+
+A new user with the name of a removed one starts clean. In every case an access token already issued for a repository works until it expires, up to `access_token_ttl_minutes`. Sign-ins made before version 0.4.0 don't say which key they came from, so the first `apikey revoke` for such a user ends all of them.
 
 Use `--password-stdin` with `user add` and `user passwd` to script account creation.
 

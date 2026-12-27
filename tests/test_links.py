@@ -201,6 +201,7 @@ class LinksTest(Api):
         store, url = self.start_server(mail=config)
         store.add_user("root", "root-password", "Root\nBcc: x", is_admin=True)
         store.add_repository(REPO_A, "game", creator="root")
+        self.root = self.issuer.user_token(store.get_user("root"))[0]
         return store, url
 
     def test_the_letter_carries_the_link(self):
@@ -226,6 +227,7 @@ class LinksTest(Api):
             self.assertTrue(body["mailError"])
             self.assertEqual(self.page(body["url"])[0], 200)
         # Without a mail server the answer says so too.
+        self.root = self.token("root")
         self.assertIn("no mail server", self.invite(email="a@example.com", send=True)[1]["mailError"])
 
     def test_letters_are_counted(self):

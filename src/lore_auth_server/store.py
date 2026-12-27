@@ -70,6 +70,11 @@ CREATE TABLE IF NOT EXISTS api_keys (
     label      TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS kept_sign_ins (
+    token_id  TEXT PRIMARY KEY,
+    user_name TEXT NOT NULL REFERENCES users(name) ON DELETE CASCADE,
+    stamp     TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS links (
     token_hash     TEXT PRIMARY KEY,
     kind           TEXT NOT NULL,
@@ -139,6 +144,10 @@ def api_key_id(key: str) -> str:
     return _hash_api_key(key)[:12]
 
 
+def _new_stamp() -> str:
+    return secrets.token_urlsafe(12)
+
+
 def _check_password(password: str) -> None:
     if len(password) < MIN_PASSWORD_LENGTH:
         raise ValueError(f"password must be at least {MIN_PASSWORD_LENGTH} characters")
@@ -179,6 +188,9 @@ class User:
     visible_to_users: bool = False
     # Where password links are sent; shown to administrators and the user only.
     email: str = ""
+    # Carried by the tokens of the sign-ins that still count; a new one ends all earlier ones.
+    # Empty until the first change for people added before stamps existed, as in their tokens.
+    stamp: str = ""
 
 
 @dataclass
@@ -260,6 +272,8 @@ class Store:
                 self._db.execute("ALTER TABLE users ADD COLUMN visible_to_users INTEGER NOT NULL DEFAULT 0")
             if "email" not in user_columns:
                 self._db.execute("ALTER TABLE users ADD COLUMN email TEXT NOT NULL DEFAULT ''")
+            if "stamp" not in user_columns:
+                self._db.execute("ALTER TABLE users ADD COLUMN stamp TEXT NOT NULL DEFAULT ''")
             if "visibility" not in {r[1] for r in self._db.execute("PRAGMA table_info(repositories)").fetchall()}:
                 self._db.execute("ALTER TABLE repositories ADD COLUMN visibility TEXT NOT NULL DEFAULT 'closed'")
 
@@ -286,16 +300,20 @@ class Store:
         if self.get_user(name):
             raise ConflictError(f"user {name} already exists")
         self._execute(
-            "INSERT INTO users (name, display_name, password_hash, is_admin, created_at) VALUES (?, ?, ?, ?, ?)",
-            (name, display_name or name, hash_password(password), int(is_admin), int(time.time())),
+            "INSERT INTO users (name, display_name, password_hash, is_admin, created_at, stamp) VALUES (?, ?, ?, ?, ?, ?)",
+            (name, display_name or name, hash_password(password), int(is_admin), int(time.time()), _new_stamp()),
         )
+        self._execute(self._DISOWN, (name,))
 
-    _USER_COLUMNS = "name, display_name, is_admin, disabled, visible_to_users, email"
+    # A new person does not inherit the repositories of a removed one with the same name.
+    _DISOWN = "UPDATE repositories SET creator = '' WHERE creator = ?"
+
+    _USER_COLUMNS = "name, display_name, is_admin, disabled, visible_to_users, email, stamp"
 
     @staticmethod
     def _user(r: sqlite3.Row) -> User:
         return User(r["name"], r["display_name"], bool(r["is_admin"]), bool(r["disabled"]),
-                    bool(r["visible_to_users"]), r["email"])
+                    bool(r["visible_to_users"]), r["email"], r["stamp"])
 
     def get_user(self, name: str) -> User | None:
         rows = self._query(f"SELECT {self._USER_COLUMNS} FROM users WHERE name = ?", (name,))
@@ -313,11 +331,33 @@ class Store:
             return user
         return None
 
-    def set_password(self, name: str, password: str) -> None:
+    def set_password(self, name: str, password: str, keep: str = "") -> None:
+        """A new password; ends every sign-in of the user but the one whose token has the ID `keep`."""
         _check_password(password)
-        if not self._execute("UPDATE users SET password_hash = ? WHERE name = ?", (hash_password(password), name)):
+        stamp = _new_stamp()
+        if not self._execute("UPDATE users SET password_hash = ?, stamp = ? WHERE name = ?",
+                             (hash_password(password), stamp, name)):
             raise NotFoundError(f"no such user: {name}")
+        self._execute("DELETE FROM kept_sign_ins WHERE user_name = ?", (name,))
+        if keep:
+            self._execute("INSERT INTO kept_sign_ins (token_id, user_name, stamp) VALUES (?, ?, ?)", (keep, name, stamp))
         self._execute("DELETE FROM links WHERE kind = 'password' AND user_name = ?", (name,))
+
+    def end_sign_ins(self, name: str) -> None:
+        """Tokens issued to the user so far stop working: they sign in again everywhere."""
+        if not self._execute("UPDATE users SET stamp = ? WHERE name = ?", (_new_stamp(), name)):
+            raise NotFoundError(f"no such user: {name}")
+        self._execute("DELETE FROM kept_sign_ins WHERE user_name = ?", (name,))
+
+    def sign_in_counts(self, user: User, token_id: str, stamp: str, key_id: str) -> bool:
+        """Whether a token with these marks still stands for `user`: not ended since, and its API key not revoked."""
+        if key_id and not self._query("SELECT 1 FROM api_keys WHERE substr(key_hash, 1, 12) = ? AND user_name = ?",
+                                      (key_id, user.name)):
+            return False
+        if stamp == user.stamp:
+            return True
+        return bool(self._query("SELECT 1 FROM kept_sign_ins WHERE token_id = ? AND user_name = ? AND stamp = ?",
+                                (token_id, user.name, user.stamp)))
 
     def set_email(self, name: str, email: str) -> None:
         if not self._execute("UPDATE users SET email = ? WHERE name = ?", (email, name)):
@@ -338,10 +378,13 @@ class Store:
     def set_disabled(self, name: str, disabled: bool) -> None:
         if not self._execute("UPDATE users SET disabled = ? WHERE name = ?", (int(disabled), name)):
             raise NotFoundError(f"no such user: {name}")
+        if disabled:
+            self.end_sign_ins(name)  # enabling the account later does not bring them back
 
     def remove_user(self, name: str) -> None:
         if not self._execute("DELETE FROM users WHERE name = ?", (name,)):
             raise NotFoundError(f"no such user: {name}")
+        self._execute(self._DISOWN, (name,))
 
     # Repositories
 
@@ -589,8 +632,9 @@ class Store:
                     if self._db.execute("SELECT 1 FROM users WHERE lower(name) = lower(?)", (name,)).fetchone():
                         raise ConflictError(f"user {name} already exists")
                     self._db.execute(
-                        "INSERT INTO users (name, display_name, password_hash, is_admin, email, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                        (name, display_name or link.display_name or name, hashed, int(link.is_admin), link.email, now))
+                        "INSERT INTO users (name, display_name, password_hash, is_admin, email, created_at, stamp) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (name, display_name or link.display_name or name, hashed, int(link.is_admin), link.email, now, _new_stamp()))
+                    self._db.execute(self._DISOWN, (name,))
                     if link.resource_id and not link.is_admin:
                         self._db.execute(
                             "INSERT INTO grants (user_name, resource_id, access, push_protected) VALUES (?, ?, ?, ?)",
@@ -646,4 +690,8 @@ class Store:
         return [(k.id, k.label, k.created_at) for k in self.api_keys(user)]
 
     def revoke_api_keys(self, user: str) -> int:
+        """Also ends the sign-ins made with these keys: their tokens name the key."""
+        found = self.get_user(user)
+        if found and not found.stamp and self.api_keys(user):
+            self.end_sign_ins(user)  # tokens of earlier versions don't name it: all of them end
         return self._execute("DELETE FROM api_keys WHERE user_name = ?", (user,))

@@ -113,6 +113,7 @@ def build_parser() -> argparse.ArgumentParser:
     pw.add_argument("name")
     pw.add_argument("--password-stdin", action="store_true")
     for name, help_text in (("remove", "delete a user"), ("disable", "block sign-in"), ("enable", "allow sign-in"),
+                            ("sign-out", "end every sign-in: sign in again everywhere"),
                             ("make-admin", "grant administrator rights"), ("drop-admin", "revoke administrator rights"),
                             ("show-admin", "list an administrator to every user"),
                             ("hide-admin", "list an administrator only where they work")):
@@ -225,6 +226,9 @@ def _admin_command(args, store: Store, config: Config) -> None:
         elif args.action in ("disable", "enable"):
             store.set_disabled(args.name, args.action == "disable")
             print(f"user {args.name} {args.action}d")
+        elif args.action == "sign-out":
+            store.end_sign_ins(args.name)
+            print(f"every sign-in of {args.name} ended")
         elif args.action in ("make-admin", "drop-admin"):
             store.set_admin(args.name, args.action == "make-admin")
             print("done")

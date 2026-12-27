@@ -17,7 +17,7 @@ from .proto import rebac_api_pb2 as rebac_pb
 from .proto import rebac_api_pb2_grpc as rebac_grpc
 from .proto import user_api_pb2 as user_pb
 from .proto import user_api_pb2_grpc as user_grpc
-from .store import ALL_REPOSITORIES, GUEST_NAME, WRITE, ConflictError, Link, Repository, Store, User
+from .store import ALL_REPOSITORIES, GUEST_NAME, WRITE, ConflictError, Link, Repository, Store, User, api_key_id
 from .tokens import TokenError, TokenIssuer
 
 log = logging.getLogger(__name__)
@@ -108,6 +108,14 @@ class Authority:
         """The user a token names. A guest has no account and is known only while guests are let in."""
         user = self.store.get_user(name)
         return GUEST if user is None and name == GUEST_NAME and self.guests() else user
+
+    def user_of(self, claims: dict) -> User | None:
+        """The user of a verified token, or None when they are gone or this sign-in has been ended."""
+        user = self.get_user(str(claims.get("sub", "")))
+        if user is None or user is GUEST:
+            return user
+        marks = (str(claims.get(name, "")) for name in ("jti", "stamp", "key"))
+        return user if self.store.sign_in_counts(user, *marks) else None
 
     def opens(self, user: User, repository: Repository | None) -> bool:
         """Whether `repository` is open for `user` to read without a grant."""
@@ -223,9 +231,9 @@ class Authority:
             claims = self.issuer.verify(token)
         except TokenError as e:
             context.abort(grpc.StatusCode.UNAUTHENTICATED, str(e))
-        user = self.get_user(claims.get("sub", ""))
+        user = self.user_of(claims)
         if user is None or user.disabled:
-            context.abort(grpc.StatusCode.UNAUTHENTICATED, "unknown or disabled user")
+            context.abort(grpc.StatusCode.UNAUTHENTICATED, "unknown or disabled user, or this sign-in was ended")
         return user
 
     def member_from_context(self, context: grpc.ServicerContext) -> User:
@@ -235,8 +243,8 @@ class Authority:
             context.abort(grpc.StatusCode.PERMISSION_DENIED, "sign in with an account")
         return user
 
-    def user_token_message(self, user: User) -> pb.UserToken:
-        token, expires_at = self.issuer.user_token(user)
+    def user_token_message(self, user: User, key_id: str = "") -> pb.UserToken:
+        token, expires_at = self.issuer.user_token(user, key_id)
         return pb.UserToken(user_token=token, expires_at=expires_at, user_id=user.name, user_name=user.display_name)
 
 
@@ -286,7 +294,7 @@ class UrcAuthApi(pb_grpc.UrcAuthApiServicer):
         if user is None:
             context.abort(grpc.StatusCode.UNAUTHENTICATED, "invalid API key")
         log.info("user %s signed in with an API key", user.name)
-        return self.a.user_token_message(user)
+        return self.a.user_token_message(user, api_key_id(key))
 
     # Authorization: the client trades its user token for a short-lived token
     # that lists the repositories it may access; loreserver checks that list.
@@ -313,7 +321,7 @@ class UrcAuthApi(pb_grpc.UrcAuthApiServicer):
                 claims = self.a.issuer.verify(request.target_user.user_token)
             except TokenError as e:
                 context.abort(grpc.StatusCode.UNAUTHENTICATED, str(e))
-            user = self.a.get_user(claims.get("sub", "")) or caller
+            user = self.a.user_of(claims) or caller
         allowed, denied = [], []
         for resource_id in request.resource_id:
             actions = self.a.permissions(user, resource_id)
@@ -341,7 +349,7 @@ class UrcAuthApi(pb_grpc.UrcAuthApiServicer):
             claims = self.a.issuer.verify(request.target_user.user_token)
         except TokenError as e:
             context.abort(grpc.StatusCode.UNAUTHENTICATED, str(e))
-        user = self.a.get_user(claims.get("sub", ""))
+        user = self.a.user_of(claims)
         if user is None:
             context.abort(grpc.StatusCode.NOT_FOUND, "unknown user")
         return pb.VerifyUserResponse(user_info=pb.UserInfo(user_id=user.name, display_name=user.display_name))

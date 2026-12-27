@@ -99,6 +99,7 @@ Content-Type: application/json
 | `password-links` | `POST /users/{name}/password-link`, see [Password links](#password-links). |
 | `email` | Users carry `email` for administrators, which `POST /users` and `PATCH /users/{name}` set (`""` removes it). |
 | `visibility` | `PUT /repositories/{id}/visibility`; the discovery document has `guests`, `GET /me` has `guest`, see [Open repositories](#open-repositories). |
+| `sign-out` | `POST /users/{name}/sign-out`; a new password, blocking, deleting and revoking keys end the sign-ins they concern. |
 | `password-change` | `PUT /me/password`: every user changes their own password. |
 | `admin-visibility` | Users carry `visibleToUsers`, which `PATCH /users/{name}` changes, see [Users](#users). |
 
@@ -116,7 +117,7 @@ This is the `user_token` from `UrcAuthApi` (`GetAuthSession`, `ExchangeAPIKeyFor
 
 | Status | `code` | When | What the client does |
 |---|---|---|---|
-| `401` | `unauthenticated` | No token, a malformed, forged, foreign or expired token, a repository access token, or a user that no longer exists. The response has a `WWW-Authenticate: Bearer` header. | Ask the user to sign in again. |
+| `401` | `unauthenticated` | No token, a malformed, forged, foreign or expired token, a repository access token, a user that no longer exists, or a sign-in that was ended. The response has a `WWW-Authenticate: Bearer` header. | Ask the user to sign in again. |
 | `403` | `user_disabled` | The account is disabled. | Tell the user; signing in again won't help. |
 | `403` | `forbidden` | The user isn't an administrator. Every endpoint requires administrator rights, except `GET /me`, `GET /servers`, `GET /rules`, `GET /users` and sharing a repository the user created (see [Sharing your own repository](#sharing-your-own-repository)). | Hide the administration features. |
 | `429` | `too_many_requests` | Too many failed attempts from this address. The `Retry-After` header gives the wait in seconds. | Wait, then retry. |
@@ -192,7 +193,7 @@ Content-Type: application/json
 HTTP/1.1 204 No Content
 ```
 
-The old password stops working at once. Tokens issued before the change stay valid until they expire.
+The old password stops working at once. Servers SHOULD end the user's other sign-ins with it and keep the one whose token came with the request; those that announce `sign-out` do.
 
 Errors: `403 wrong_password` when `currentPassword` is wrong, `400 invalid_request` for a new password the server doesn't accept, `429 too_many_requests` after repeated wrong passwords for the account (wait for `Retry-After` seconds). Requires the `password-change` feature.
 
@@ -261,7 +262,7 @@ Changes a user. Send at least one field; fields you leave out keep their values.
 |---|---|---|
 | `displayName` | string | An empty string resets it to the user name. |
 | `admin` | boolean | Grant or revoke administrator rights. |
-| `disabled` | boolean | Block or allow sign-in. |
+| `disabled` | boolean | Block or allow sign-in. Blocking ends every sign-in: after it is allowed again, the user signs in anew. |
 | `visibleToUsers` | boolean | List an administrator to every user (feature `admin-visibility`). |
 
 ```http
@@ -296,11 +297,19 @@ Content-Type: application/json
 HTTP/1.1 204 No Content
 ```
 
+A server that announces `sign-out` also ends every sign-in of the user: tokens issued so far get `401`.
+
 Errors: `404 not_found`, `400 invalid_request` for a password the server doesn't accept.
+
+#### POST /users/{name}/sign-out
+
+Ends every sign-in of the user, on all computers and for all API keys: tokens issued so far get `401 unauthenticated`. The password and the keys stay, so whoever has them signs in again. Repository access tokens already issued work until they expire. No body, answers `204`. Requires the `sign-out` feature.
+
+Errors: `404 not_found` for an unknown user.
 
 #### DELETE /users/{name}
 
-Deletes a user together with their grants and API keys.
+Deletes a user together with their grants and API keys. Repositories they created stay, without a creator: administrators manage them. A new user with the same name gets none of it: neither those repositories nor the old sign-ins.
 
 ```http
 DELETE /api/v1/users/bob
@@ -495,7 +504,7 @@ Errors: `404 not_found` for an unknown user.
 
 #### DELETE /api-keys/{name}
 
-Revokes **every** API key of user `{name}` and returns how many were revoked. Revoking when there are no keys isn't an error.
+Revokes **every** API key of user `{name}` and returns how many were revoked. Revoking when there are no keys isn't an error. Sign-ins made with these keys end too, on servers that announce `sign-out`.
 
 ```http
 DELETE /api/v1/api-keys/ci-bot
@@ -707,7 +716,7 @@ A one-time link with which the user sets a new password; for administrators. The
 The software behind the API, for its administrators.
 
 ```json
-{ "name": "lore-auth-server", "version": "0.3.0", "updateCommand": "sudo /opt/lore-auth-server/venv/bin/lore-auth-server update" }
+{ "name": "lore-auth-server", "version": "0.4.0", "updateCommand": "sudo /opt/lore-auth-server/venv/bin/lore-auth-server update" }
 ```
 
 `updateCommand` is what an administrator runs on the server to update it, or `null`. A client MAY show it as text to copy. It MUST NOT run it.

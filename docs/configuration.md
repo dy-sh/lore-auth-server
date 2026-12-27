@@ -38,7 +38,7 @@ Gmail, for example, takes `smtp.gmail.com`, port 587, your address and an app pa
 
 - Keep `data_dir` private: `signing-key.pem` can mint tokens for any user. Back up `auth.db` and `signing-key.pem` together.
 - Deleting `signing-key.pem` invalidates every issued token; users simply sign in again.
-- Removing or disabling a user stops new sign-ins and token exchanges at once. Access tokens already issued remain valid until they expire.
+- A new password, removing or disabling a user stops new sign-ins and token exchanges at once, see [Ending access](users-and-access.md#ending-access). Access tokens already issued remain valid until they expire.
 - Failed password attempts are throttled per client address (5 attempts per 5 minutes).
 - The login page is only as safe as its transport: always use HTTPS for remote users.
 - An administrator's user token controls every account through the admin API, and it stays valid for `user_token_ttl_hours` (30 days by default). If you only manage users on the server, set `admin_api = false`.

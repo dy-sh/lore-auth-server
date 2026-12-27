@@ -93,6 +93,7 @@ class RulesApiTest(Api):
     def test_the_configuration_gives_the_first_value(self):
         store, url = self.start_server(repository_create="admins")
         store.add_user("root", "root-password", is_admin=True)
+        self.root = self.issuer.user_token(store.get_user("root"))[0]
         self.assertEqual(self.call("GET", "/api/v1/rules", self.root, url=url)[1]["rules"]["repositoryCreate"], "admins")
         self.call("PATCH", "/api/v1/rules", self.root, {"repositoryCreate": "everyone"}, url=url)
         self.assertEqual(self.call("GET", "/api/v1/rules", self.root, url=url)[1]["rules"]["repositoryCreate"], "everyone")

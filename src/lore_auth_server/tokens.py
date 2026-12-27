@@ -102,9 +102,13 @@ class TokenIssuer:
             "jti": uuid.uuid4().hex,
         }
 
-    def user_token(self, user: User) -> tuple[str, int]:
-        """Authentication (identity) token. Returns the token and its expiry."""
+    def user_token(self, user: User, key_id: str = "") -> tuple[str, int]:
+        """Authentication (identity) token, `key_id` when an API key was given for it. Returns the token and its expiry."""
         claims = self._base_claims(user, self.config.user_token_ttl_hours * 3600)
+        if user.stamp:
+            claims["stamp"] = user.stamp
+        if key_id:
+            claims["key"] = key_id
         return self._sign(claims), claims["exp"]
 
     def access_token(self, user: User, resources: list[dict]) -> tuple[str, int]:

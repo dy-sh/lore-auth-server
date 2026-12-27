@@ -31,7 +31,8 @@ VERSION = 1
 DISCOVERY_PATH = "/.well-known/lore-admin"
 BASE = "/api/v1"
 FEATURES = ["users", "grants", "grant-access", "repositories", "api-keys", "servers", "password-change", "admin-visibility",
-            "rules", "rule-visibility", "server-info", "invitations", "password-links", "email", "visibility"]
+            "rules", "rule-visibility", "server-info", "invitations", "password-links", "email", "visibility",
+            "sign-out"]
 MAX_BODY_BYTES = 8192
 _DRAIN_LIMIT_BYTES = 1 << 20
 MAX_TEXT_LENGTH = 128  # display names and API key labels
@@ -90,6 +91,7 @@ ROUTES = [
     _route("PATCH", "users/{}", "update_user", body=True),
     _route("DELETE", "users/{}", "delete_user"),
     _route("PUT", "users/{}/password", "set_password", body=True),
+    _route("POST", "users/{}/sign-out", "sign_out_user"),
     _route("POST", "users/{}/password-link", "create_password_link", body=True),
     _route("GET", "invitations", "list_invitations", admin=False),
     _route("POST", "invitations", "create_invitation", body=True, admin=False),
@@ -119,6 +121,7 @@ class _Call:
     params: list[str]
     query: dict[str, str]
     body: dict[str, Any]
+    token_id: str = ""
 
 
 _KINDS = {bool: "boolean", str: "string", list: "list"}
@@ -240,7 +243,7 @@ class AdminApi:
             raise ApiError(405, "method_not_allowed", f"use {allowed}", {"Allow": allowed})
 
         raw_body = self._read_body(headers, rfile) if route.body else b""
-        user = self._authenticate(headers.get("Authorization"), address)
+        user, token_id = self._authenticate(headers.get("Authorization"), address)
         if route.admin and not user.is_admin:
             raise ApiError(403, "forbidden", "administrator rights required")
         if user is GUEST and not route.guest:
@@ -248,7 +251,7 @@ class AdminApi:
         query = self._query(url.query, route.query)
         body = self._parse_body(headers, raw_body)
         params = [s for p, s in zip(route.pattern, segments, strict=True) if p is None]
-        call = _Call(user, address, params, query, body)
+        call = _Call(user, address, params, query, body, token_id)
         try:
             return getattr(self, route.handler)(call)
         except NotFoundError as e:
@@ -258,7 +261,7 @@ class AdminApi:
         except ValueError as e:
             raise _bad_request(str(e)) from None
 
-    def _authenticate(self, header: str | None, address: str) -> User:
+    def _authenticate(self, header: str | None, address: str) -> tuple[User, str]:
         if not header:
             raise _unauthenticated("authorization required", invalid_token=False)
         scheme, _, token = header.strip().partition(" ")
@@ -282,12 +285,14 @@ class AdminApi:
             raise _unauthenticated("invalid token") from None
         if "resources" in claims:
             raise _unauthenticated("this is a repository access token, use the user token")
-        user = self.a.get_user(str(claims.get("sub", "")))
-        if user is None:
+        named = self.a.get_user(str(claims.get("sub", "")))
+        if named is None:
             raise _unauthenticated("unknown user")
-        if user.disabled:
+        if named.disabled:
             raise ApiError(403, "user_disabled", "this account is disabled")
-        return user
+        if self.a.user_of(claims) is None:
+            raise _unauthenticated("this sign-in was ended, sign in again")
+        return named, str(claims.get("jti", ""))
 
     @staticmethod
     def _query(raw: str, allowed: frozenset[str]) -> dict[str, str]:
@@ -467,6 +472,12 @@ class AdminApi:
         self._audit(call, "changed the password of user %s", name)
         return Response(204)
 
+    def sign_out_user(self, call: _Call) -> Response:
+        name = call.params[0]
+        self.store.end_sign_ins(name)
+        self._audit(call, "ended every sign-in of user %s", name)
+        return Response(204)
+
     def change_own_password(self, call: _Call) -> Response:
         body = _fields(call.body, {"currentPassword": str, "password": str})
         name = call.user.name
@@ -479,7 +490,8 @@ class AdminApi:
             self.password_throttle.fail(name)
             log.warning("admin API: wrong current password of user %s from %s", name, call.address)
             raise ApiError(403, "wrong_password", "the current password is wrong")
-        self.store.set_password(name, body["password"])
+        # The other sign-ins end; the one asking goes on.
+        self.store.set_password(name, body["password"], keep=call.token_id)
         log.info("user %s changed their password from %s", name, call.address)
         return Response(204)
 
