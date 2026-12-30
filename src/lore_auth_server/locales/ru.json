@@ -31,5 +31,9 @@
   "Your account is ready": "Учётная запись готова",
   "Sign in from your app as {name} with the password you have just chosen.": "Войдите в приложении как {name} с паролем, который только что придумали.",
   "Server address": "Адрес сервера",
-  "Open the project in Rovalt": "Открыть проект в Rovalt"
+  "Open the project in Rovalt": "Открыть проект в Rovalt",
+  "Choose your own password": "Придумайте свой пароль",
+  "An administrator set the password you signed in with. Replace it, and only you will know it.": "Пароль, с которым вы вошли, задал администратор. Замените его, и новый будете знать только вы.",
+  "Save and sign in": "Сохранить и войти",
+  "This is the password you were given. Choose another one.": "Это пароль, который вам выдали. Придумайте другой."
 }

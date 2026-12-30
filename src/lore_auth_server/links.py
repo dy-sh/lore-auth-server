@@ -71,7 +71,7 @@ _FIELD = """  <label for="{id}">{label}</label>
 """
 
 
-def _field(ident: str, label: str, value: str = "", extra: str = "") -> str:
+def field(ident: str, label: str, value: str = "", extra: str = "") -> str:
     return _FIELD.format(id=ident, label=html.escape(label), value=html.escape(value), extra=extra)
 
 
@@ -114,16 +114,16 @@ class LinkPages:
     def _form(self, link: Link, lang: str, given: dict[str, str] | None = None, error: str = "") -> str:
         e = html.escape
         given = given or {}
-        password = _field("password", tr(lang, "Password"), "",
+        password = field("password", tr(lang, "Password"), "",
                           f'type="password" autocomplete="new-password" minlength="{MIN_PASSWORD_LENGTH}" required')
-        password += _field("again", tr(lang, "Password once more"), "", 'type="password" autocomplete="new-password" required')
+        password += field("again", tr(lang, "Password once more"), "", 'type="password" autocomplete="new-password" required')
         if link.kind == "invite":
             title, intro, button = tr(lang, "Create your account"), _invitation_line(self.a, link, lang), tr(lang, "Create account")
-            fields = _field("username", tr(lang, "User name"), given.get("username", ""),
+            fields = field("username", tr(lang, "User name"), given.get("username", ""),
                             'autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="64" autofocus required')
             hint = tr(lang, "Latin letters and digits. You sign in with it, and it stays in the history of versions: it can't be changed later.")
             fields += f'  <p class="hint">{e(hint)}</p>\n'
-            fields += _field("name", tr(lang, "Your name, as others see it"), given.get("name", link.display_name), 'autocomplete="name" maxlength="128"')
+            fields += field("name", tr(lang, "Your name, as others see it"), given.get("name", link.display_name), 'autocomplete="name" maxlength="128"')
         else:
             title, button = tr(lang, "New password"), tr(lang, "Save password")
             intro = tr(lang, "For {name} on {host}.", name=link.user or "", host=_host(self.a))

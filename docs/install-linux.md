@@ -19,7 +19,7 @@ sudo apt install -y python3-venv
 sudo useradd --system --home-dir /var/lib/lore-auth-server --shell /usr/sbin/nologin lore-auth
 sudo install -d -o lore-auth -g lore-auth -m 0755 /var/lib/lore-auth-server
 sudo python3 -m venv /opt/lore-auth-server/venv
-sudo /opt/lore-auth-server/venv/bin/pip install https://github.com/dy-sh/lore-auth-server/archive/refs/tags/v0.4.1.tar.gz
+sudo /opt/lore-auth-server/venv/bin/pip install https://github.com/dy-sh/lore-auth-server/archive/refs/tags/v0.5.0.tar.gz
 ```
 
 Later versions are installed with `lore-auth-server update`, see [updating.md](updating.md).

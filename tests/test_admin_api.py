@@ -110,7 +110,8 @@ class AdminApiTest(unittest.TestCase):
              "features": ["users", "grants", "grant-access", "repositories", "api-keys", "servers",
                           "password-change", "admin-visibility",
                          "rules", "rule-visibility", "server-info", "invitations", "password-links", "email", "visibility",
-                         "sign-out"], "guests": False},
+                         "sign-out", "password-change-required", "sign-ins", "repository-creator", "blocked-grants"],
+             "guests": False},
         )
         self.assertError(self.call("POST", "/.well-known/lore-admin", body={}), 405, "method_not_allowed")
 
@@ -340,19 +341,20 @@ class AdminApiTest(unittest.TestCase):
     def test_users(self):
         status, body, _ = self.call("GET", "/api/v1/users", self.root)
         self.assertEqual(status, 200)
+        self.assertRegex(body["users"][2].pop("lastSignInAt"), r"^\d{4}-\d\d-\d\dT[\d:]+Z$")  # who asks
         self.assertEqual(
             body["users"],
             [
-                {"name": "alice", "displayName": "alice", "admin": False, "disabled": False, "visibleToUsers": False, "email": ""},
-                {"name": "bob", "displayName": "bob", "admin": False, "disabled": False, "visibleToUsers": False, "email": ""},
-                {"name": "root", "displayName": "Root", "admin": True, "disabled": False, "visibleToUsers": False, "email": ""},
+                {"name": "alice", "displayName": "alice", "admin": False, "disabled": False, "visibleToUsers": False, "email": "", "mustChangePassword": False, "lastSignInAt": None},
+                {"name": "bob", "displayName": "bob", "admin": False, "disabled": False, "visibleToUsers": False, "email": "", "mustChangePassword": False, "lastSignInAt": None},
+                {"name": "root", "displayName": "Root", "admin": True, "disabled": False, "visibleToUsers": False, "email": "", "mustChangePassword": False},
             ],
         )
 
         created = {"name": "carol", "password": "carol-password", "displayName": " Carol Smith "}
         status, body, _ = self.call("POST", "/api/v1/users", self.root, created)
         self.assertEqual(status, 201)
-        self.assertEqual(body, {"name": "carol", "displayName": "Carol Smith", "admin": False, "disabled": False, "visibleToUsers": False, "email": ""})
+        self.assertEqual(body, {"name": "carol", "displayName": "Carol Smith", "admin": False, "disabled": False, "visibleToUsers": False, "email": "", "mustChangePassword": True, "lastSignInAt": None})
         self.assertIsNotNone(self.store.check_password("carol", "carol-password"))
         status, body, _ = self.call("POST", "/api/v1/users", self.root,
                                     {"name": "dave", "password": "dave-password", "admin": True})
@@ -377,7 +379,7 @@ class AdminApiTest(unittest.TestCase):
         status, body, _ = self.call("PATCH", "/api/v1/users/carol", self.root,
                                     {"displayName": "Carol S.", "admin": True, "disabled": True, "visibleToUsers": False, "email": ""})
         self.assertEqual(status, 200)
-        self.assertEqual(body, {"name": "carol", "displayName": "Carol S.", "admin": True, "disabled": True, "visibleToUsers": False, "email": ""})
+        self.assertEqual(body, {"name": "carol", "displayName": "Carol S.", "admin": True, "disabled": True, "visibleToUsers": False, "email": "", "mustChangePassword": True, "lastSignInAt": None})
         self.assertIsNone(self.store.check_password("carol", "carol-password"))  # disabled
         status, body, _ = self.call("PATCH", "/api/v1/users/carol", self.root, {"disabled": False, "displayName": ""})
         self.assertEqual((status, body["disabled"], body["displayName"]), (200, False, "carol"))
@@ -413,13 +415,13 @@ class AdminApiTest(unittest.TestCase):
         self.assertEqual(self.call("PUT", "/api/v1/users/root/password", self.root, new_password)[0], 204)
 
     def test_grants(self):
-        game = {"user": "alice", "repository": "a" * 32, "repositoryName": "game", "access": "write", "pushProtected": False}
+        game = {"user": "alice", "repository": "a" * 32, "repositoryName": "game", "access": "write", "pushProtected": False, "disabled": False}
         self.assertEqual(self.call("GET", "/api/v1/grants", self.root)[:2], (200, {"grants": [game]}))
 
         status, body, _ = self.call("PUT", "/api/v1/grants", self.root, {"user": "bob", "repository": "secret"})
-        self.assertEqual((status, body), (200, {"user": "bob", "repository": "b" * 32, "repositoryName": "secret", "access": "write", "pushProtected": False}))
+        self.assertEqual((status, body), (200, {"user": "bob", "repository": "b" * 32, "repositoryName": "secret", "access": "write", "pushProtected": False, "disabled": False}))
         status, body, _ = self.call("PUT", "/api/v1/grants", self.root, {"user": "bob", "repository": "*"})
-        self.assertEqual((status, body), (200, {"user": "bob", "repository": "*", "repositoryName": None, "access": "write", "pushProtected": False}))
+        self.assertEqual((status, body), (200, {"user": "bob", "repository": "*", "repositoryName": None, "access": "write", "pushProtected": False, "disabled": False}))
         unregistered = {"user": "bob", "repository": "urc-" + "d" * 32}
         status, body, _ = self.call("PUT", "/api/v1/grants", self.root, unregistered)
         self.assertEqual((status, body["repository"], body["repositoryName"]), (200, "d" * 32, None))

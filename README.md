@@ -7,7 +7,7 @@ Lore Server has no user accounts of its own. It verifies JWTs and delegates sign
 `lore-auth-server` implements that protocol, and `lore.user.v1` that newer Lore servers use to register, rename and list repositories, in one Python process:
 
 - **Browser sign-in.** `lore auth login` (and GUI clients built on the Lore client library, such as Anchorpoint for Lore) opens a login page, the user enters a username and password, and the client continues on its own.
-- **Per-repository access.** Grant users access to specific repositories or to all of them. Repository creators get access to their own repositories automatically.
+- **Per-repository access.** Grant users access to specific repositories or to all of them. Repository creators get access to their own repositories automatically, and can give them to somebody else.
 - **Administrators.** Admins can access, delete and manage every repository.
 - **Invitations.** A one-time link lets a new person choose their own user name and password, and replaces a forgotten password. The service can mail it, or you send it in a messenger.
 - **Open repositories (off by default).** An administrator can open a repository to anyone, read only and without an account; everything else stays closed.
@@ -69,7 +69,7 @@ The API is **on by default**. To turn it off, set `admin_api = false` under `[se
 
 ```bash
 curl -s https://lore.example.com:41343/.well-known/lore-admin
-# {"protocol": "lore-admin", "version": 1, "base": "/api/v1", "features": ["users", "grants", "grant-access", "repositories", "api-keys", "servers", "password-change", "admin-visibility", "rules", "rule-visibility", "server-info", "invitations", "password-links", "email", "visibility"], "guests": false}
+# {"protocol": "lore-admin", "version": 1, "base": "/api/v1", "features": ["users", "grants", "grant-access", "repositories", "api-keys", "servers", "password-change", "admin-visibility", "rules", "rule-visibility", "server-info", "invitations", "password-links", "email", "visibility", "sign-out", "password-change-required", "sign-ins", "repository-creator", "blocked-grants"], "guests": false}
 ```
 
 ## Limitations

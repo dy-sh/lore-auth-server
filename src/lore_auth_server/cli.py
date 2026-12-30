@@ -10,6 +10,7 @@ import os
 import signal
 import sys
 import threading
+import time
 from concurrent import futures
 from pathlib import Path
 
@@ -76,6 +77,10 @@ def _read_password(args) -> str:
     return password
 
 
+def _when(seconds: int) -> str:
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(seconds))
+
+
 def lore_config_snippet(config: Config) -> str:
     return f"""# Add to the loreserver config (for example /etc/lore/config/local.toml)
 # and restart loreserver. Remove resource_claim if it is present.
@@ -109,15 +114,21 @@ def build_parser() -> argparse.ArgumentParser:
     add.add_argument("--display-name", default="")
     add.add_argument("--admin", action="store_true", help="full access to all repositories")
     add.add_argument("--password-stdin", action="store_true", help="read the password from stdin")
+    must_change = "the person has to choose their own password when they first sign in with this one"
+    add.add_argument("--must-change", action="store_true", help=must_change)
     pw = user.add_parser("passwd", help="change a password")
     pw.add_argument("name")
     pw.add_argument("--password-stdin", action="store_true")
+    pw.add_argument("--must-change", action="store_true", help=must_change)
     for name, help_text in (("remove", "delete a user"), ("disable", "block sign-in"), ("enable", "allow sign-in"),
-                            ("sign-out", "end every sign-in: sign in again everywhere"),
                             ("make-admin", "grant administrator rights"), ("drop-admin", "revoke administrator rights"),
                             ("show-admin", "list an administrator to every user"),
                             ("hide-admin", "list an administrator only where they work")):
         user.add_parser(name, help=help_text).add_argument("name")
+    user.add_parser("sign-ins", help="when and how a user signed in, and which sign-ins still work").add_argument("name")
+    out = user.add_parser("sign-out", help="end every sign-in, or one of them")
+    out.add_argument("name")
+    out.add_argument("id", nargs="?", help="only this one, as `user sign-ins` shows it")
     user.add_parser("list", help="list users and their grants")
     user.add_parser("password-link", help="print a one-time link to set a new password").add_argument("name")
 
@@ -147,6 +158,9 @@ def build_parser() -> argparse.ArgumentParser:
     rvis = repo.add_parser("visibility", help="who reads a repository without a grant: nobody, everyone signed in, or anyone at all")
     rvis.add_argument("repository")
     rvis.add_argument("value", choices=VISIBILITIES)
+    rtr = repo.add_parser("transfer", help="make another user the creator; the previous one keeps write access")
+    rtr.add_argument("repository")
+    rtr.add_argument("user")
     rrm = repo.add_parser("remove", help="forget a repository")
     rrm.add_argument("repository")
 
@@ -210,10 +224,10 @@ def main(argv: list[str] | None = None) -> None:
 def _admin_command(args, store: Store, config: Config) -> None:
     if args.cmd == "user":
         if args.action == "add":
-            store.add_user(args.name, _read_password(args), args.display_name, args.admin)
+            store.add_user(args.name, _read_password(args), args.display_name, args.admin, issued=args.must_change)
             print(f"user {args.name} created")
         elif args.action == "passwd":
-            store.set_password(args.name, _read_password(args))
+            store.set_password(args.name, _read_password(args), issued=args.must_change)
             print("password changed")
         elif args.action == "password-link":
             if store.get_user(args.name) is None:
@@ -227,8 +241,20 @@ def _admin_command(args, store: Store, config: Config) -> None:
             store.set_disabled(args.name, args.action == "disable")
             print(f"user {args.name} {args.action}d")
         elif args.action == "sign-out":
-            store.end_sign_ins(args.name)
-            print(f"every sign-in of {args.name} ended")
+            if args.id:
+                store.end_sign_in(args.name, args.id)
+                print("sign-in ended")
+            else:
+                store.end_sign_ins(args.name)
+                print(f"every sign-in of {args.name} ended")
+        elif args.action == "sign-ins":
+            user = store.get_user(args.name)
+            if user is None:
+                raise NotFoundError(f"no such user: {args.name}")
+            print(f"last sign-in: {_when(user.last_sign_in) if user.last_sign_in else 'not known'}")
+            for s in store.sign_ins(args.name):
+                how = f"key {s.key_label}".rstrip() if s.method == "key" else s.method or "-"
+                print(f"{s.id}  {_when(s.created_at)}  until {_when(s.expires_at)}  {how}")
         elif args.action in ("make-admin", "drop-admin"):
             store.set_admin(args.name, args.action == "make-admin")
             print("done")
@@ -239,7 +265,7 @@ def _admin_command(args, store: Store, config: Config) -> None:
             names = {r.resource_id: r.name for r in store.list_repositories()}
             for u in store.list_users():
                 flags = ", ".join(f for f, on in (("admin", u.is_admin), ("listed", u.is_admin and u.visible_to_users),
-                                                   ("disabled", u.disabled)) if on)
+                                                   ("disabled", u.disabled), ("must change password", u.password_issued)) if on)
                 grants = [
                     ("all" if g.resource_id == "urc-*" else names.get(g.resource_id, g.resource_id))
                     + (" (read)" if g.access == "read" else " (+protected)" if g.push_protected else "")
@@ -285,6 +311,9 @@ def _admin_command(args, store: Store, config: Config) -> None:
             resource = store.resolve_repository(args.id)
             store.add_repository(resource, args.name)
             print(f"repository {args.name} registered")
+        elif args.action == "transfer":
+            previous = store.transfer_repository(store.resolve_repository(args.repository), args.user)
+            print(f"{args.user} is the creator now" + (f"; {previous} keeps write access" if previous not in ("", args.user) else ""))
         elif args.action == "visibility":
             store.set_visibility(store.resolve_repository(args.repository), args.value)
             if args.value == "public" and store.rules()["publicRepositories"] != "allowed":

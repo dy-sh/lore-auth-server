@@ -6,7 +6,7 @@ While the service is away nobody can sign in or get access to a repository, and 
 sudo /opt/lore-auth-server/venv/bin/lore-auth-server update
 ```
 
-It installs the latest version, or the one you name (`update 0.4.1`). `--check` stops before anything is changed. If the systemd service has another name, add `--service <name>`.
+It installs the latest version, or the one you name (`update 0.5.0`). `--check` stops before anything is changed. If the systemd service has another name, add `--service <name>`.
 
 ## What it does
 
@@ -31,6 +31,8 @@ sudo /opt/lore-auth-server/venv/bin/lore-auth-server rollback
 ```
 
 Returns to the version before the last update, with the same checks. Only the program changes. **The database is never put back**: a repository created or access given since the update stays. A setting the older version doesn't have is kept but not applied; for example, [rules](users-and-access.md#rules) set in 0.2.0 have no effect in 0.1.0.
+
+Before 0.5.0 there are no issued passwords and no list of sign-ins. After going back there, people sign in with an issued password as with any other, and a sign-in that was ended on its own works again until it expires; to be sure, end all of that person's sign-ins (`user sign-out`). A repository given to another person stays theirs. After the next update an issued password still in use has to be replaced again.
 
 The older version doesn't have the `update` command if it is 0.1.0; update again as below.
 
@@ -76,7 +78,7 @@ Stop-ScheduledTask lore-auth-server
 Copy-Item data "data-before-update" -Recurse
 Rename-Item venv venv-old
 py -m venv venv
-venv\Scripts\pip install https://github.com/dy-sh/lore-auth-server/archive/refs/tags/v0.4.1.tar.gz
+venv\Scripts\pip install https://github.com/dy-sh/lore-auth-server/archive/refs/tags/v0.5.0.tar.gz
 Start-ScheduledTask lore-auth-server
 curl.exe https://lore.example.com:41343/health      # ok
 ```

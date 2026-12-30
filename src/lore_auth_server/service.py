@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hmac
 import logging
 import secrets
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 
 import grpc
@@ -29,6 +31,9 @@ READ_ACTIONS = ["read"]
 # Someone without an account. Not in the database: there is no password to try and nothing to grant.
 GUEST = User(GUEST_NAME, "Guest", False, False)
 USER_ACTIONS = ["read", "write"]
+# What the creator of a repository has besides: Lore lets its `owner` change the list of files that can't be
+# merged, protect branches and release other people's locks. Renaming and deleting are asked of this service.
+OWNER = "owner"
 ADMIN_ACTIONS = ["read", "write", "push-protected", "admin", "owner", "migrate", "obliterate"]
 
 
@@ -37,6 +42,9 @@ class LoginSession:
     client_state: str
     created_at: float
     user: User | None = None
+    # Who gave the right password and still has to choose their own, and the secret of the form that asks for it.
+    waiting: User | None = None
+    ticket: str = ""
 
 
 @dataclass
@@ -68,6 +76,31 @@ class LoginSessions:
                 return False
             session.user = user
             return True
+
+    def ask_password(self, code: str, user: User) -> str | None:
+        """`user` gave the right password, an issued one: the secret with which their own may follow."""
+        with self._lock:
+            self._expire()
+            session = self._sessions.get(code)
+            if session is None or session.user is not None:
+                return None
+            session.waiting, session.ticket = user, secrets.token_urlsafe(24)
+            return session.ticket
+
+    def asked(self, code: str, ticket: str) -> User | None:
+        """Who the form with this secret was shown to."""
+        with self._lock:
+            self._expire()
+            session = self._sessions.get(code)
+            if session is None or session.user is not None or session.waiting is None:
+                return None
+            return session.waiting if hmac.compare_digest(session.ticket.encode(), ticket.encode()) else None
+
+    def extend(self, code: str) -> None:
+        """Gives a session its full time again, so that it does not end between two steps of a sign-in."""
+        with self._lock:
+            if code in self._sessions:
+                self._sessions[code].created_at = time.time()
 
     def take(self, code: str, client_state: str) -> User | None:
         """The signed-in user of a completed session; the session is consumed."""
@@ -114,8 +147,19 @@ class Authority:
         user = self.get_user(str(claims.get("sub", "")))
         if user is None or user is GUEST:
             return user
-        marks = (str(claims.get(name, "")) for name in ("jti", "stamp", "key"))
-        return user if self.store.sign_in_counts(user, *marks) else None
+        sign_in, stamp, key_id = self.sign_in_id(claims), str(claims.get("stamp", "")), str(claims.get("key", ""))
+        if not self.store.sign_in_counts(user, sign_in, stamp, key_id):
+            return None
+        if sign_in and "resources" not in claims and "check" not in claims and not self.store.knows_sign_in(sign_in):
+            # Made before sign-ins were kept. Tokens without a stamp, older still, don't say how.
+            method = "key" if key_id else "password" if stamp else ""
+            self.store.add_sign_in(user, sign_in, stamp, method, key_id, int(claims.get("iat", 0)), int(claims["exp"]))
+        return user
+
+    @staticmethod
+    def sign_in_id(claims: dict) -> str:
+        """The sign-in a verified token belongs to: its own ID, or for repository access the one it was made with."""
+        return str(claims.get("sign_in") or claims.get("jti", ""))
 
     def opens(self, user: User, repository: Repository | None) -> bool:
         """Whether `repository` is open for `user` to read without a grant."""
@@ -143,6 +187,11 @@ class Authority:
         if user.is_admin:
             return True
         return repository is not None and user is not GUEST and repository.creator == user.name and self.rules()[rule] != "admins"
+
+    def may_transfer(self, user: User, repository: Repository | None) -> bool:
+        """Whether `user` may make someone else the creator. It is managing the repository and giving
+        access to it at once, so both rules have to let creators."""
+        return all(self.may_manage(user, repository, rule) for rule in ("repositoryManage", "repositoryShare"))
 
     def may_share(self, user: User, repository: Repository | None) -> bool:
         """Whether `user` may give someone access to `repository`: as `may_manage`, and by the rule
@@ -213,9 +262,8 @@ class Authority:
         writes = creator or any(g.access == WRITE for g in grants)
         if not writes:
             return list(READ_ACTIONS)
-        if any(g.push_protected for g in grants if g.access == WRITE):
-            return [*USER_ACTIONS, "push-protected"]
-        return list(USER_ACTIONS)
+        protected = any(g.push_protected for g in grants if g.access == WRITE)
+        return [*USER_ACTIONS, *(["push-protected"] if protected else []), *([OWNER] if creator else [])]
 
     def visible_repositories(self, user: User) -> list[str]:
         known = [r.resource_id for r in self.store.list_repositories()]
@@ -225,8 +273,8 @@ class Authority:
         """The user behind the request's `authorization` header, or abort UNAUTHENTICATED."""
         return self.sign_in_from_context(context)[0]
 
-    def sign_in_from_context(self, context: grpc.ServicerContext) -> tuple[User, str]:
-        """As `user_from_context`, with the ID of the API key the sign-in was made with, if any."""
+    def sign_in_from_context(self, context: grpc.ServicerContext) -> tuple[User, dict]:
+        """As `user_from_context`, with the claims of the token."""
         header = dict(context.invocation_metadata()).get("authorization", "")
         token = header[7:] if header.lower().startswith("bearer ") else header
         if not token:
@@ -238,7 +286,7 @@ class Authority:
         user = self.user_of(claims)
         if user is None or user.disabled:
             context.abort(grpc.StatusCode.UNAUTHENTICATED, "unknown or disabled user, or this sign-in was ended")
-        return user, str(claims.get("key", ""))
+        return user, claims
 
     def member_from_context(self, context: grpc.ServicerContext) -> User:
         """As `user_from_context`, but not a guest: they see the names in the history, and look nobody up."""
@@ -248,7 +296,10 @@ class Authority:
         return user
 
     def user_token_message(self, user: User, key_id: str = "") -> pb.UserToken:
-        token, expires_at = self.issuer.user_token(user, key_id)
+        token_id = uuid.uuid4().hex
+        token, expires_at = self.issuer.user_token(user, key_id, token_id)
+        if user is not GUEST:
+            self.store.add_sign_in(user, token_id, user.stamp, "key" if key_id else "password", key_id, int(time.time()), expires_at)
         return pb.UserToken(user_token=token, expires_at=expires_at, user_id=user.name, user_name=user.display_name)
 
 
@@ -304,7 +355,7 @@ class UrcAuthApi(pb_grpc.UrcAuthApiServicer):
     # that lists the repositories it may access; loreserver checks that list.
 
     def ExchangeUserTokenForMultiresourceToken(self, request, context):
-        user, key_id = self.a.sign_in_from_context(context)
+        user, claims = self.a.sign_in_from_context(context)
         resources = []
         for resource_id in request.resource_id:
             actions = self.a.permissions(user, resource_id)
@@ -312,7 +363,7 @@ class UrcAuthApi(pb_grpc.UrcAuthApiServicer):
                 resources.append({"resource_id": resource_id, "permission": actions})
         if not resources:
             context.abort(grpc.StatusCode.PERMISSION_DENIED, "no access to the requested repositories")
-        token, expires_at = self.a.issuer.access_token(user, resources, key_id)
+        token, expires_at = self.a.issuer.access_token(user, resources, str(claims.get("key", "")), self.a.sign_in_id(claims))
         return pb.ExchangeUserTokenForMultiresourceTokenResponse(
             token=pb.UserToken(user_token=token, expires_at=expires_at, user_id=user.name, user_name=user.display_name)
         )

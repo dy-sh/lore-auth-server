@@ -5,9 +5,12 @@
 ```bash
 lore-auth user add alice                    # asks for a password
 lore-auth user add bob --display-name "Bob Smith"
-lore-auth user passwd alice
+lore-auth user add carol --must-change      # carol replaces this password at the first sign-in
+lore-auth user passwd alice                 # also takes --must-change
 lore-auth user disable alice                # block sign-in, keep grants
+lore-auth user sign-ins alice               # when alice last signed in, and which sign-ins still work
 lore-auth user sign-out alice               # end every sign-in, keep the password
+lore-auth user sign-out alice 5f0c2b…       # end one of them, as `user sign-ins` shows it
 lore-auth user make-admin alice
 lore-auth user show-admin alice             # list this administrator to every user
 lore-auth user remove alice
@@ -28,6 +31,7 @@ lore-auth grant lead my-game --push-protected   # write, and push to protected b
 lore-auth revoke alice my-game
 
 lore-auth repo list
+lore-auth repo transfer my-game bob         # bob is its creator now, the previous one keeps write access
 lore-auth apikey create ci-bot --label "build server"   # printed once
 lore-auth apikey revoke ci-bot
 
@@ -46,11 +50,20 @@ Changes apply immediately: no token reissue is needed. A user who already has an
 |---|---|---|
 | `user passwd` | every sign-in of the user | grants, API keys and what was signed in with them later |
 | `user sign-out` | every sign-in of the user, also of machines with a key | the password, keys, grants |
+| `user sign-out` with an ID | that one sign-in | everything else |
 | `apikey revoke` | the keys and the sign-ins made with them | the user's other sign-ins |
 | `user disable` | every sign-in; `enable` does not bring them back | the password, keys, grants |
 | `user remove` | the account, its grants, keys and sign-ins | repositories they created: they lose their creator, and administrators manage them |
 
 A new user with the name of a removed one starts clean. In every case an access token already issued for a repository works until it expires, up to `access_token_ttl_minutes`. Sign-ins made before version 0.4.0 don't say which key they came from, so the first `apikey revoke` for such a user ends all of them.
+
+`user sign-ins` shows when and how each sign-in was made (a password or which key) and until when it works. Addresses and names of computers are not kept. Users can see and end their own sign-ins through the admin API. A sign-in made before version 0.5.0 is listed once it is used.
+
+## Issued passwords
+
+When an administrator sets somebody's password in a GUI client, that person has to choose their own when they first sign in with it: the sign-in page, or an app that has its own form, asks for it right after the issued one. Nobody is signed in with the issued password itself. API keys are not affected. There is nothing to replace after an invitation or a password link, where people choose the password themselves.
+
+On the command line it is an option, `--must-change` with `user add` and `user passwd`: there one often sets one's own password or that of a script.
 
 Use `--password-stdin` with `user add` and `user passwd` to script account creation.
 
@@ -78,7 +91,7 @@ A forgotten password is replaced with a link too: `user password-link`, or from 
 | User with a write grant for a repository, or the `*` grant | clone, pull, push, branches, locks |
 | User with a read-only grant (`--read-only`) | clone and pull only: Lore refuses pushes, new branches, locks and metadata changes |
 | User with a write grant and `--push-protected` | as a write grant, and pushes to protected branches |
-| Creator of a repository | clone, pull, push on that repository |
+| Creator of a repository | clone, pull, push on that repository; change its list of files that can't be merged, protect its branches and release other people's locks |
 | Any signed-in user, for a repository open to the server | clone and pull only |
 | Anyone, for a public repository | clone and pull only, also without an account |
 | Anyone else | nothing; the repository is hidden from `lore repository list` |
@@ -110,7 +123,13 @@ A rename keeps the id, the grants and every copy; the old address stops working.
 
 A grant is write access unless it is made with `--read-only` (Lore 0.13 and later tell the two apart). Grants made before access levels existed are write access. Running `grant` again for the same user and repository changes the access. A grant to one repository and the `*` grant add up: the wider access wins.
 
-A protected branch takes pushes only from users with the `push-protected` right: administrators, and users granted `--push-protected` (which needs write access). Everyone else brings changes into it by merging. Only the repository's owner, an administrator or its creator can protect or unprotect a branch (Lore 0.13 and later).
+A protected branch takes pushes only from users with the `push-protected` right: administrators, and users granted `--push-protected` (which needs write access). Everyone else brings changes into it by merging. Only an administrator or the repository's creator can protect or unprotect a branch (Lore 0.13 and later).
+
+### Giving a repository to another person
+
+`repo transfer`, or a GUI client, makes another user the creator. Administrators may do it always, the creator while the rules `repositoryManage` and `repositoryShare` let creators. The new creator gets everything a creator may do. The previous one keeps write access as an ordinary grant, which the new creator may take away, and can't take the repository back.
+
+The new creator's rights in Lore come with their next access token, within `access_token_ttl_minutes`. Lore itself remembers who first created the repository. While that person may still write to it, Lore lets them protect and unprotect branches; narrow their access to reading if they shouldn't.
 
 ### Open and public repositories
 

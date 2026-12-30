@@ -14,8 +14,9 @@ from urllib.parse import parse_qs, urlparse
 
 from . import i18n
 from .admin_api import AdminApi, Response
-from .links import LinkPages
+from .links import LinkPages, field
 from .service import Authority
+from .store import MIN_PASSWORD_LENGTH, SamePasswordError, User
 
 log = logging.getLogger(__name__)
 
@@ -85,6 +86,24 @@ DONE = """<h1>Signed in</h1>
 
 EXPIRED = """<h1>Link expired</h1>
 <p>This sign-in link is no longer valid. Start signing in again from your Lore client.</p>"""
+
+
+def own_password_form(session: str, ticket: str, user: User, lang: str, error: str = "") -> str:
+    """The step after an issued password: the person's own one."""
+    e, tr = html.escape, i18n.tr
+    rules = f'type="password" autocomplete="new-password" minlength="{MIN_PASSWORD_LENGTH}" required'
+    problem = f'  <p class="error">{e(error)}</p>\n' if error else ""
+    return (
+        f"<h1>{e(tr(lang, 'Choose your own password'))}</h1>\n"
+        f"<p>{e(tr(lang, 'An administrator set the password you signed in with. Replace it, and only you will know it.'))}</p>\n"
+        f'<form method="post" action="/login">\n'
+        f'  <input type="hidden" name="session" value="{e(session)}">\n'
+        f'  <input type="hidden" name="ticket" value="{e(ticket)}">\n'
+        f'  <input type="hidden" name="username" autocomplete="username" value="{e(user.name)}">\n'
+        + field("password", tr(lang, "New password"), "", rules + " autofocus")
+        + field("again", tr(lang, "Password once more"), "", rules)
+        + f'  <button type="submit">{e(tr(lang, "Save and sign in"))}</button>\n{problem}</form>'
+    )
 
 
 class Throttle:
@@ -162,6 +181,9 @@ def make_handler(authority: Authority):
             try:
                 body = json.loads(self.rfile.read(length) or b"{}")
                 session, username, password = str(body["session"]), str(body["username"]).strip(), str(body["password"])
+                own = body.get("newPassword")
+                if own is not None and not isinstance(own, str):
+                    raise TypeError
             except (ValueError, KeyError, TypeError):
                 self._error(400, "bad_request", "expected session, username and password")
                 return
@@ -178,10 +200,61 @@ def make_handler(authority: Authority):
                 log.warning("failed sign-in for %r from %s (app)", username, address)
                 self._error(401, "wrong_credentials", "Wrong user name or password.")
                 return
+            changed = False
+            if user.password_issued:
+                if own is None:
+                    # 404, as from a service without this endpoint: an app that doesn't know the code
+                    # opens the page in the browser, which asks for the new password.
+                    self._error(404, "password_change_required", "An administrator set this password. Choose your own.")
+                    return
+                if len(own) < MIN_PASSWORD_LENGTH:
+                    self._error(400, "password_too_short", f"The password must have at least {MIN_PASSWORD_LENGTH} characters.")
+                    return
+                try:
+                    user = self._own_password(session, user, own)
+                except SamePasswordError:
+                    self._error(400, "password_unchanged", "Choose a password other than the one you were given.")
+                    return
+                if user is None:
+                    self._error(401, "wrong_credentials", "Wrong user name or password.")
+                    return
+                changed = True
             if not authority.sessions.complete(session, user):
                 self._error(410, "session_expired", "This sign-in session is no longer valid. Start signing in again.")
                 return
-            self._json(200, {"user": user.name, "displayName": user.display_name})
+            self._json(200, {"user": user.name, "displayName": user.display_name, "passwordChanged": changed})
+
+        def _own_password(self, session: str, user: User, password: str) -> User | None:
+            authority.sessions.extend(session)
+            changed = authority.store.replace_issued_password(user, password)
+            if changed:
+                log.info("user %s replaced the issued password from %s", user.name, self.client_address[0])
+            return changed
+
+        def _own_password_page(self, form: dict[str, list[str]], session: str) -> None:
+            """The second step of the page: the form with the person's own password was sent."""
+            lang = i18n.language(self.headers.get("Accept-Language"))
+            ticket, password = form["ticket"][0], form.get("password", [""])[0]
+            user = authority.sessions.asked(session, ticket)
+            if user is None:
+                self._page(410, EXPIRED)
+                return
+            error, changed = "", None
+            if len(password) < MIN_PASSWORD_LENGTH:
+                error = i18n.tr(lang, "The password must have at least {n} characters.", n=MIN_PASSWORD_LENGTH)
+            elif password != form.get("again", [""])[0]:
+                error = i18n.tr(lang, "The passwords are different.")
+            else:
+                try:
+                    changed = self._own_password(session, user, password)
+                except SamePasswordError:
+                    error = i18n.tr(lang, "This is the password you were given. Choose another one.")
+            if error:
+                self._page(400, own_password_form(session, ticket, user, lang, error), lang)
+            elif changed is None or not authority.sessions.complete(session, changed):
+                self._page(410, EXPIRED)
+            else:
+                self._page(200, DONE.format(name=html.escape(changed.display_name)))
 
         def _admin(self, method: str) -> bool:
             """Serve an admin API request; False when the path is not part of the (enabled) API."""
@@ -205,7 +278,7 @@ def make_handler(authority: Authority):
                 self._send(200, jwks_body, "application/json")
             elif url.path == SIGN_IN_PATH:
                 # Lets an app check, before showing its form, that this service takes it.
-                self._json(200, {"passwordSignIn": True})
+                self._json(200, {"passwordSignIn": True, "passwordChange": True})
             elif url.path == "/health":
                 self._send(200, b"ok", "text/plain")
             elif url.path == "/login":
@@ -251,6 +324,9 @@ def make_handler(authority: Authority):
             if not authority.sessions.exists(session):
                 self._page(410, EXPIRED)
                 return
+            if "ticket" in form:
+                self._own_password_page(form, session)
+                return
             if throttle.blocked(address):
                 error = '<p class="error">Too many failed attempts. Try again in a few minutes.</p>'
                 self._page(429, FORM.format(session=html.escape(session), error=error))
@@ -261,6 +337,14 @@ def make_handler(authority: Authority):
                 log.warning("failed sign-in for %r from %s", username, address)
                 error = '<p class="error">Wrong user name or password.</p>'
                 self._page(401, FORM.format(session=html.escape(session), error=error))
+                return
+            if user.password_issued:
+                ticket = authority.sessions.ask_password(session, user)
+                if ticket is None:
+                    self._page(410, EXPIRED)
+                    return
+                lang = i18n.language(self.headers.get("Accept-Language"))
+                self._page(200, own_password_form(session, ticket, user, lang), lang)
                 return
             if not authority.sessions.complete(session, user):
                 self._page(410, EXPIRED)

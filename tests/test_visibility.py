@@ -68,7 +68,8 @@ class VisibilityApiTest(Api):
         self.assertTrue(self.call("GET", "/.well-known/lore-admin")[1]["guests"])
         self.assertTrue(self.call("GET", "/api/v1/me", guest)[1]["guest"])
         body = self.about(guest)[1]
-        self.assertEqual(body["can"], {"create": False, "invite": False, "write": False, "share": False, "unshare": False, "manage": False})
+        self.assertEqual(body["can"], {"create": False, "invite": False, "write": False, "share": False, "unshare": False, "manage": False,
+                                       "transfer": False, "administer": False})
         self.assertEqual(self.about(guest, REPO_B)[0], 403)
         for method, path, sent in (
             ("GET", "/api/v1/users", None), ("GET", f"/api/v1/grants?repository={REPO_A[4:]}", None),

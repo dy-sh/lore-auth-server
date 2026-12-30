@@ -28,6 +28,10 @@ class ConflictError(ValueError):
     """The change conflicts with existing data (duplicate user, ambiguous repository name)."""
 
 
+class SamePasswordError(ValueError):
+    """The password to replace an issued one is that same password."""
+
+
 # The schema only ever grows: new tables, new columns with a default. An older version keeps
 # working on a database a newer one has opened, so an update can be undone without restoring
 # the database, which would lose what people did since. `lore-auth-server update` checks this.
@@ -75,6 +79,17 @@ CREATE TABLE IF NOT EXISTS kept_sign_ins (
     user_name TEXT NOT NULL REFERENCES users(name) ON DELETE CASCADE,
     stamp     TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS sign_ins (
+    token_id   TEXT PRIMARY KEY,
+    user_name  TEXT NOT NULL REFERENCES users(name) ON DELETE CASCADE,
+    stamp      TEXT NOT NULL DEFAULT '',
+    method     TEXT NOT NULL DEFAULT '',
+    key_id     TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    ended      INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS sign_ins_of_user ON sign_ins (user_name, created_at);
 CREATE TABLE IF NOT EXISTS links (
     token_hash     TEXT PRIMARY KEY,
     kind           TEXT NOT NULL,
@@ -191,6 +206,21 @@ class User:
     # Carried by the tokens of the sign-ins that still count; a new one ends all earlier ones.
     # Empty until the first change for people added before stamps existed, as in their tokens.
     stamp: str = ""
+    # The password was chosen by an administrator: the person replaces it when they sign in with it.
+    password_issued: bool = False
+    # When they last signed in, 0 when not known.
+    last_sign_in: int = 0
+
+
+@dataclass
+class SignIn:
+    """A sign-in that still counts: one user token."""
+
+    id: str
+    method: str  # "password", "key", or empty when made before sign-ins were kept and not known
+    key_label: str | None
+    created_at: int
+    expires_at: int
 
 
 @dataclass
@@ -274,6 +304,12 @@ class Store:
                 self._db.execute("ALTER TABLE users ADD COLUMN email TEXT NOT NULL DEFAULT ''")
             if "stamp" not in user_columns:
                 self._db.execute("ALTER TABLE users ADD COLUMN stamp TEXT NOT NULL DEFAULT ''")
+            # The hash of the password an administrator chose. It is compared with the one in use, so any
+            # version that changes the password, also one that doesn't know this column, clears the demand.
+            if "issued_password" not in user_columns:
+                self._db.execute("ALTER TABLE users ADD COLUMN issued_password TEXT NOT NULL DEFAULT ''")
+            if "last_sign_in" not in user_columns:
+                self._db.execute("ALTER TABLE users ADD COLUMN last_sign_in INTEGER NOT NULL DEFAULT 0")
             if "visibility" not in {r[1] for r in self._db.execute("PRAGMA table_info(repositories)").fetchall()}:
                 self._db.execute("ALTER TABLE repositories ADD COLUMN visibility TEXT NOT NULL DEFAULT 'closed'")
 
@@ -291,7 +327,8 @@ class Store:
 
     # Users
 
-    def add_user(self, name: str, password: str, display_name: str = "", is_admin: bool = False) -> None:
+    def add_user(self, name: str, password: str, display_name: str = "", is_admin: bool = False, issued: bool = False) -> None:
+        """`issued`: the person has to choose another password when they first sign in with this one."""
         if not USER_NAME_RE.match(name):
             raise ValueError("user name may contain letters, digits and _ . @ - (max 64 chars)")
         _check_password(password)
@@ -299,21 +336,24 @@ class Store:
             raise ValueError(f"the name {GUEST_NAME} is kept for those without an account")
         if self.get_user(name):
             raise ConflictError(f"user {name} already exists")
+        hashed = hash_password(password)
         self._execute(
-            "INSERT INTO users (name, display_name, password_hash, is_admin, created_at, stamp) VALUES (?, ?, ?, ?, ?, ?)",
-            (name, display_name or name, hash_password(password), int(is_admin), int(time.time()), _new_stamp()),
+            "INSERT INTO users (name, display_name, password_hash, issued_password, is_admin, created_at, stamp) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (name, display_name or name, hashed, hashed if issued else "", int(is_admin), int(time.time()), _new_stamp()),
         )
         self._execute(self._DISOWN, (name,))
 
     # A new person does not inherit the repositories of a removed one with the same name.
     _DISOWN = "UPDATE repositories SET creator = '' WHERE creator = ?"
 
-    _USER_COLUMNS = "name, display_name, is_admin, disabled, visible_to_users, email, stamp"
+    _USER_COLUMNS = ("name, display_name, is_admin, disabled, visible_to_users, email, stamp, last_sign_in, "
+                     "password_hash = issued_password AS password_issued")
 
     @staticmethod
     def _user(r: sqlite3.Row) -> User:
         return User(r["name"], r["display_name"], bool(r["is_admin"]), bool(r["disabled"]),
-                    bool(r["visible_to_users"]), r["email"], r["stamp"])
+                    bool(r["visible_to_users"]), r["email"], r["stamp"], bool(r["password_issued"]), r["last_sign_in"])
 
     def get_user(self, name: str) -> User | None:
         rows = self._query(f"SELECT {self._USER_COLUMNS} FROM users WHERE name = ?", (name,))
@@ -323,25 +363,45 @@ class Store:
         return [self._user(r) for r in self._query(f"SELECT {self._USER_COLUMNS} FROM users ORDER BY name")]
 
     def check_password(self, name: str, password: str) -> User | None:
+        # The user first: a password replaced while this one is checked leaves them with an old stamp.
+        user = self.get_user(name)
         rows = self._query("SELECT password_hash FROM users WHERE name = ?", (name,))
         stored = rows[0]["password_hash"] if rows else hash_password("timing-equalizer")
         ok = verify_password(password, stored)
-        user = self.get_user(name) if rows else None
         if ok and user and not user.disabled:
             return user
         return None
 
-    def set_password(self, name: str, password: str, keep: str = "") -> None:
-        """A new password; ends every sign-in of the user but the one whose token has the ID `keep`."""
+    def set_password(self, name: str, password: str, keep: str = "", issued: bool = False) -> None:
+        """A new password; ends every sign-in of the user but the one whose token has the ID `keep`.
+        `issued`: as in `add_user`."""
         _check_password(password)
-        stamp = _new_stamp()
-        if not self._execute("UPDATE users SET password_hash = ?, stamp = ? WHERE name = ?",
-                             (hash_password(password), stamp, name)):
+        stamp, hashed = _new_stamp(), hash_password(password)
+        if not self._execute("UPDATE users SET password_hash = ?, issued_password = ?, stamp = ? WHERE name = ?",
+                             (hashed, hashed if issued else "", stamp, name)):
             raise NotFoundError(f"no such user: {name}")
         self._execute("DELETE FROM kept_sign_ins WHERE user_name = ?", (name,))
         if keep:
             self._execute("INSERT INTO kept_sign_ins (token_id, user_name, stamp) VALUES (?, ?, ?)", (keep, name, stamp))
         self._execute("DELETE FROM links WHERE kind = 'password' AND user_name = ?", (name,))
+
+    def replace_issued_password(self, user: User, password: str) -> User | None:
+        """The person's own password instead of the issued one they have just signed in with. None when
+        that one was replaced meanwhile. Nothing has to end: a new sign-in needs the new password."""
+        _check_password(password)
+        rows = self._query("SELECT password_hash FROM users WHERE name = ?", (user.name,))
+        if not rows:
+            return None
+        if verify_password(password, rows[0]["password_hash"]):
+            raise SamePasswordError("choose a password other than the one you were given")
+        if not self._execute(
+            "UPDATE users SET password_hash = ?, issued_password = '' WHERE name = ? AND password_hash = ? "
+            "AND issued_password = password_hash AND stamp = ? AND disabled = 0",
+            (hash_password(password), user.name, rows[0]["password_hash"], user.stamp),
+        ):
+            return None
+        self._execute("DELETE FROM links WHERE kind = 'password' AND user_name = ?", (user.name,))
+        return self.get_user(user.name)
 
     def end_sign_ins(self, name: str) -> None:
         """Tokens issued to the user so far stop working: they sign in again everywhere."""
@@ -351,6 +411,8 @@ class Store:
 
     def sign_in_counts(self, user: User, token_id: str, stamp: str, key_id: str) -> bool:
         """Whether a token with these marks still stands for `user`: not ended since, and its API key not revoked."""
+        if self._query("SELECT 1 FROM sign_ins WHERE token_id = ? AND ended = 1", (token_id,)):
+            return False
         if key_id and not self._query("SELECT 1 FROM api_keys WHERE substr(key_hash, 1, 12) = ? AND user_name = ?",
                                       (key_id, user.name)):
             return False
@@ -358,6 +420,38 @@ class Store:
             return True
         return bool(self._query("SELECT 1 FROM kept_sign_ins WHERE token_id = ? AND user_name = ? AND stamp = ?",
                                 (token_id, user.name, user.stamp)))
+
+    def add_sign_in(self, user: User, token_id: str, stamp: str, method: str, key_id: str, created_at: int, expires_at: int) -> None:
+        """Keeps a sign-in for the list; one that is there already stays as it is."""
+        with self._lock:
+            self._db.execute("DELETE FROM sign_ins WHERE expires_at < ?", (int(time.time()),))
+            added = self._db.execute(
+                "INSERT OR IGNORE INTO sign_ins (token_id, user_name, stamp, method, key_id, created_at, expires_at) "
+                "SELECT ?, name, ?, ?, ?, ?, ? FROM users WHERE name = ?",
+                (token_id, stamp, method, key_id, created_at, expires_at, user.name)).rowcount
+            if added:
+                self._db.execute("UPDATE users SET last_sign_in = max(last_sign_in, ?) WHERE name = ?", (created_at, user.name))
+
+    def knows_sign_in(self, token_id: str) -> bool:
+        return bool(self._query("SELECT 1 FROM sign_ins WHERE token_id = ?", (token_id,)))
+
+    def sign_ins(self, name: str) -> list[SignIn]:
+        """The sign-ins of the user that still count (as `sign_in_counts` says), the latest first."""
+        rows = self._query(
+            "SELECT s.token_id, s.method, s.created_at, s.expires_at, k.label FROM sign_ins s "
+            "JOIN users u ON u.name = s.user_name "
+            "LEFT JOIN api_keys k ON s.key_id <> '' AND substr(k.key_hash, 1, 12) = s.key_id AND k.user_name = s.user_name "
+            "WHERE s.user_name = ? AND s.ended = 0 AND s.expires_at >= ? AND (s.key_id = '' OR k.key_hash IS NOT NULL) "
+            "AND (s.stamp = u.stamp OR EXISTS (SELECT 1 FROM kept_sign_ins c WHERE c.token_id = s.token_id "
+            "AND c.user_name = s.user_name AND c.stamp = u.stamp)) ORDER BY s.created_at DESC, s.token_id",
+            (name, int(time.time())))
+        return [SignIn(r["token_id"], r["method"], r["label"], r["created_at"], r["expires_at"]) for r in rows]
+
+    def end_sign_in(self, name: str, sign_in_id: str) -> None:
+        """Ends one sign-in of the user; the others go on. It stays in the table until its token expires."""
+        if not self._execute("UPDATE sign_ins SET ended = 1 WHERE token_id = ? AND user_name = ? AND ended = 0",
+                             (sign_in_id, name)):
+            raise NotFoundError(f"no such sign-in of {name}: {sign_in_id}")
 
     def set_email(self, name: str, email: str) -> None:
         if not self._execute("UPDATE users SET email = ? WHERE name = ?", (email, name)):
@@ -408,6 +502,34 @@ class Store:
             if self.get_repository(resource_id) is None:
                 raise NotFoundError(f"unknown repository: {resource_id}")
             raise ConflictError(f"another repository is named {name}")
+
+    def transfer_repository(self, resource_id: str, user: str, expected: str | None = None) -> str:
+        """Makes `user` the creator of the repository and returns the previous one, who keeps writing to it
+        by a grant. `expected`: who has to be the creator still, or nothing changes."""
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                repository = self._db.execute("SELECT creator FROM repositories WHERE resource_id = ?", (resource_id,)).fetchone()
+                if repository is None:
+                    raise NotFoundError(f"unknown repository: {resource_id}")
+                previous = repository["creator"]
+                if expected is not None and previous != expected:
+                    raise ConflictError("the repository has another creator already")
+                person = self._db.execute("SELECT disabled FROM users WHERE name = ?", (user,)).fetchone()
+                if person is None:
+                    raise NotFoundError(f"no such user: {user}")
+                if person["disabled"]:
+                    raise ConflictError(f"user {user} is disabled")
+                if previous != user:
+                    self._db.execute("UPDATE repositories SET creator = ? WHERE resource_id = ?", (user, resource_id))
+                    self._db.execute(
+                        "INSERT INTO grants (user_name, resource_id, access) SELECT name, ?, 'write' FROM users WHERE name = ? "
+                        "ON CONFLICT (user_name, resource_id) DO UPDATE SET access = excluded.access", (resource_id, previous))
+                self._db.execute("COMMIT")
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
+        return previous
 
     def remove_repository(self, resource_id: str) -> None:
         self._execute("DELETE FROM repositories WHERE resource_id = ?", (resource_id,))

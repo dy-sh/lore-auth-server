@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 
 from lore_auth_server.config import Config, load_config
-from lore_auth_server.probe import Answer, _compare, copy_data
+from lore_auth_server.probe import Answer, _compare, _expected, copy_data
 from lore_auth_server.service import Authority
 from lore_auth_server.store import Store
 from lore_auth_server.tokens import TokenIssuer
@@ -49,6 +49,18 @@ class CompareTest(unittest.TestCase):
         self.assertIn("less access", self.compare(Answer({REPO: {"read"}}), (False, {REPO: W}))[0])
         self.assertIn("nobody gave", self.compare(Answer({REPO: W}), (False, {}))[0])
         self.assertIn("refused", self.compare(Answer({}, "INTERNAL", False), (False, {REPO: W}))[0])
+
+    def test_an_older_version_may_leave_out_what_creators_got_later(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+            config = Config("https://a.test:1", "https://a.test:2", ["a.test"], data_dir=Path(folder))
+            store = Store(config.db_path)
+            self.addCleanup(store.close)
+            store.add_user("ann", "ann-password")
+            store.add_repository(REPO, "game", creator="ann")
+            expected = _expected(Authority(config, store, TokenIssuer(config)))
+            for rights in (W, W | {"owner"}):
+                self.assertEqual(_compare({"ann": Answer({REPO: rights})}, expected, expected), [])
+            self.assertIn("less access", _compare({"ann": Answer({REPO: {"read"}})}, expected, expected)[0])
 
     def test_a_disabled_user_has_to_be_refused(self):
         self.assertEqual(self.compare(Answer({}, "UNAUTHENTICATED", True), (True, {})), [])

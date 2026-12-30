@@ -19,7 +19,7 @@ from typing import Any, BinaryIO, Protocol
 from urllib.parse import parse_qs, unquote, urlparse
 
 from . import __version__, i18n, links, mail
-from .service import GUEST, Authority
+from .service import GUEST, OWNER, Authority
 from .store import ALL_REPOSITORIES, RULES, VISIBILITIES, WRITE, ApiKey, ConflictError, Link, NotFoundError, Repository, User, api_key_id, server_url
 from .tokens import TokenError, TokenExpired
 from .update import update_command
@@ -32,10 +32,11 @@ DISCOVERY_PATH = "/.well-known/lore-admin"
 BASE = "/api/v1"
 FEATURES = ["users", "grants", "grant-access", "repositories", "api-keys", "servers", "password-change", "admin-visibility",
             "rules", "rule-visibility", "server-info", "invitations", "password-links", "email", "visibility",
-            "sign-out"]
+            "sign-out", "password-change-required", "sign-ins", "repository-creator", "blocked-grants"]
 MAX_BODY_BYTES = 8192
 _DRAIN_LIMIT_BYTES = 1 << 20
 MAX_TEXT_LENGTH = 128  # display names and API key labels
+MAX_SIGN_INS = 100  # in one answer, the latest ones: a build machine signs in many times a day
 MAX_OPEN_INVITATIONS = 50  # of one user who isn't an administrator
 MAX_LETTERS_PER_HOUR = 30  # sent for one user: this service must not become a way to mail strangers
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
@@ -92,6 +93,8 @@ ROUTES = [
     _route("DELETE", "users/{}", "delete_user"),
     _route("PUT", "users/{}/password", "set_password", body=True),
     _route("POST", "users/{}/sign-out", "sign_out_user"),
+    _route("GET", "users/{}/sign-ins", "list_sign_ins", admin=False),
+    _route("DELETE", "users/{}/sign-ins/{}", "end_sign_in", admin=False),
     _route("POST", "users/{}/password-link", "create_password_link", body=True),
     _route("GET", "invitations", "list_invitations", admin=False),
     _route("POST", "invitations", "create_invitation", body=True, admin=False),
@@ -102,6 +105,7 @@ ROUTES = [
     _route("DELETE", "grants", "delete_grant", body=True, admin=False),
     _route("GET", "repositories", "list_repositories"),
     _route("PUT", "repositories/{}/visibility", "set_visibility", body=True, admin=False),
+    _route("PUT", "repositories/{}/creator", "transfer_repository", body=True, admin=False),
     _route("GET", "api-keys", "list_api_keys", query={"user"}),
     _route("POST", "api-keys", "create_api_key", body=True),
     _route("DELETE", "api-keys/{}", "delete_api_keys"),
@@ -181,7 +185,8 @@ def _repository_id(resource_id: str) -> str:
 def _user_json(user: User, private: bool = True) -> dict:
     """`private`: with what only administrators see."""
     return {
-        **({"email": user.email} if private else {}),
+        **({"email": user.email, "mustChangePassword": user.password_issued,
+            "lastSignInAt": _timestamp(user.last_sign_in) if user.last_sign_in else None} if private else {}),
         "name": user.name,
         "displayName": user.display_name,
         "admin": user.is_admin,
@@ -351,7 +356,10 @@ class AdminApi:
             raise NotFoundError(f"no such user: {name}")
         return user
 
-    def _grant_json(self, user: str, resource_id: str, names: dict[str, str]) -> dict:
+    def _grant_json(self, call: _Call, user: str, resource_id: str, names: dict[str, str], repository: Repository | None = None) -> dict:
+        """`repository`: the one asked about. Whether the person is blocked is told to those who manage who has it."""
+        person = self.store.get_user(user)
+        told = self.a.may_manage(call.user, repository or self._repository(resource_id), "repositoryShare")
         found = self.store.grant_details(user, resource_id)
         access, push_protected = (found[0].access, found[0].push_protected) if found else ("write", False)
         return {
@@ -360,6 +368,7 @@ class AdminApi:
             "repositoryName": names.get(resource_id),
             "access": access,
             "pushProtected": push_protected,
+            **({"disabled": person is not None and person.disabled} if told else {}),
         }
 
     def _require_own(self, call: _Call, resource_id: str) -> None:
@@ -429,12 +438,13 @@ class AdminApi:
         return people
 
     def create_user(self, call: _Call) -> Response:
-        body = _fields(call.body, {"name": str, "password": str}, {"displayName": str, "admin": bool, "email": str})
+        body = _fields(call.body, {"name": str, "password": str},
+                       {"displayName": str, "admin": bool, "email": str, "mustChange": bool})
         name = body["name"]
         email = mail.check_address(body["email"]) if body.get("email") else ""
         display_name = _text(body.get("displayName", ""), "displayName")
         is_admin = body.get("admin", False)
-        self.store.add_user(name, body["password"], display_name, is_admin)
+        self.store.add_user(name, body["password"], display_name, is_admin, issued=body.get("mustChange", True))
         if email:
             self.store.set_email(name, email)
         self._audit(call, "created user %s%s", name, " (administrator)" if is_admin else "")
@@ -466,9 +476,10 @@ class AdminApi:
         return Response(200, _user_json(self._require_user(name)))
 
     def set_password(self, call: _Call) -> Response:
-        body = _fields(call.body, {"password": str})
+        body = _fields(call.body, {"password": str}, {"mustChange": bool})
         name = call.params[0]
-        self.store.set_password(name, body["password"])
+        # Somebody else's password is known to two people until its owner replaces it.
+        self.store.set_password(name, body["password"], issued=body.get("mustChange", name != call.user.name))
         self._audit(call, "changed the password of user %s", name)
         return Response(204)
 
@@ -476,6 +487,35 @@ class AdminApi:
         name = call.params[0]
         self.store.end_sign_ins(name)
         self._audit(call, "ended every sign-in of user %s", name)
+        return Response(204)
+
+    def _require_self(self, call: _Call, name: str) -> None:
+        """Sign-ins are seen and ended by their owner and administrators."""
+        if name != call.user.name and not call.user.is_admin:
+            raise ApiError(403, "forbidden", "you may see and end only your own sign-ins")
+        self._require_user(name)
+
+    def list_sign_ins(self, call: _Call) -> Response:
+        name = call.params[0]
+        self._require_self(call, name)
+        found = self.store.sign_ins(name)
+        last = self.store.get_user(name).last_sign_in
+        return Response(200, {
+            "lastSignInAt": _timestamp(last) if last else None,
+            "total": len(found),
+            "signIns": [
+                {"id": s.id, "method": s.method or None, "keyLabel": s.key_label, "signedInAt": _timestamp(s.created_at),
+                 "expiresAt": _timestamp(s.expires_at), "current": s.id == call.token_id}
+                for s in found[:MAX_SIGN_INS]
+            ],
+        })
+
+    def end_sign_in(self, call: _Call) -> Response:
+        name, sign_in = call.params
+        self._require_self(call, name)
+        self.store.end_sign_in(name, sign_in)
+        who = "admin" if call.user.is_admin else "user"
+        log.info("%s %s from %s: ended a sign-in of user %s", who, call.user.name, call.address, name)
         return Response(204)
 
     def change_own_password(self, call: _Call) -> Response:
@@ -490,6 +530,8 @@ class AdminApi:
             self.password_throttle.fail(name)
             log.warning("admin API: wrong current password of user %s from %s", name, call.address)
             raise ApiError(403, "wrong_password", "the current password is wrong")
+        if call.user.password_issued and body["currentPassword"] == body["password"]:
+            raise _bad_request("choose a password other than the one you were given")
         # The other sign-ins end; the one asking goes on.
         self.store.set_password(name, body["password"], keep=call.token_id)
         log.info("user %s changed their password from %s", name, call.address)
@@ -644,8 +686,9 @@ class AdminApi:
                 raise ApiError(403, "forbidden", "administrator rights required to list every grant")
             self._require_access(call, resource_id)
             pairs = self.store.list_grants(user, resource_id) + self.store.list_grants(user, ALL_REPOSITORIES)
-            return Response(200, {"grants": [self._grant_json(u, rid, names) for u, rid in pairs]})
-        grants = [self._grant_json(u, rid, names) for u, rid in self.store.list_grants(user, resource_id)]
+            repository = self._repository(resource_id)
+            return Response(200, {"grants": [self._grant_json(call, u, rid, names, repository) for u, rid in pairs]})
+        grants = [self._grant_json(call, u, rid, names) for u, rid in self.store.list_grants(user, resource_id)]
         return Response(200, {"grants": grants})
 
     def _grant_target(self, call: _Call, optional: dict[str, type] | None = None) -> tuple[str, str]:
@@ -671,7 +714,7 @@ class AdminApi:
         self.store.grant(user, resource_id, access, push_protected)
         self._audit(call, "granted %s %s access to %s%s", user, access, _repository_id(resource_id),
                     " with pushes to protected branches" if push_protected else "")
-        return Response(200, self._grant_json(user, resource_id, self._repository_names()))
+        return Response(200, self._grant_json(call, user, resource_id, self._repository_names()))
 
     def delete_grant(self, call: _Call) -> Response:
         user, resource_id = self._grant_target(call)
@@ -686,6 +729,24 @@ class AdminApi:
             for r in self.store.list_repositories()
         ]
         return Response(200, {"repositories": repositories})
+
+    def transfer_repository(self, call: _Call) -> Response:
+        user = _not_empty(_fields(call.body, {"user": str})["user"], "user")
+        resource_id = self.store.resolve_repository(call.params[0])
+        repository = self._repository(resource_id)
+        if repository is None and call.user.is_admin:
+            raise NotFoundError(f"unknown repository: {call.params[0]}")
+        if not self.a.may_transfer(call.user, repository):
+            rules = self.a.rules()
+            closed = next((r for r in ("repositoryManage", "repositoryShare") if rules[r] == "admins"), None)
+            who = "an administrator" if closed else "an administrator or the repository's creator"
+            raise ApiError(403, "forbidden", self.a.refusal(closed or "repositoryManage", who, "give it to another person"))
+        if not call.user.is_admin and self._require_user(user).disabled:
+            raise NotFoundError(f"no such user: {user}")
+        previous = self.store.transfer_repository(resource_id, user, expected=repository.creator)
+        self._audit(call, "gave repository %s to %s (its creator was %s)", repository.name, user, previous or "unknown")
+        return Response(200, {"repository": _repository_id(resource_id), "repositoryName": repository.name,
+                              "creator": user, "previous": previous or None})
 
     def set_visibility(self, call: _Call) -> Response:
         visibility = _fields(call.body, {"visibility": str})["visibility"]
@@ -726,7 +787,11 @@ class AdminApi:
             can["share"] = self.a.may_share(user, repository)
             can["unshare"] = self.a.may_manage(user, repository, "repositoryShare")
             can["manage"] = self.a.may_manage(user, repository, "repositoryManage")
+            can["transfer"] = repository is not None and self.a.may_transfer(user, repository)
+            can["administer"] = OWNER in (self.a.permissions(user, resource_id) or [])
             about = {"visibility": self._visibility_json(user, repository)}
+            if user is not GUEST:
+                about["creator"] = repository.creator or None if repository else None
         if user.is_admin:
             return {"rules": rules, "hidden": hidden, "can": can, **about}
         return {"rules": {name: value for name, value in rules.items() if name not in hidden}, "can": can, **about}

@@ -86,7 +86,7 @@ class TokenIssuer:
         signature = self._key.sign(signing_input.encode(), padding.PKCS1v15(), hashes.SHA256())
         return signing_input + "." + _b64(signature)
 
-    def _base_claims(self, user: User, ttl_seconds: int, key_id: str) -> dict:
+    def _base_claims(self, user: User, ttl_seconds: int, key_id: str, token_id: str = "") -> dict:
         now = int(time.time())
         return {
             "iss": self.config.issuer,
@@ -99,22 +99,28 @@ class TokenIssuer:
             "is_service_account": False,
             "iat": now,
             "exp": now + ttl_seconds,
-            "jti": uuid.uuid4().hex,
+            "jti": token_id or uuid.uuid4().hex,
             # What ends the sign-in this token belongs to, see Store.sign_in_counts.
             **({"stamp": user.stamp} if user.stamp else {}),
             **({"key": key_id} if key_id else {}),
         }
 
-    def user_token(self, user: User, key_id: str = "") -> tuple[str, int]:
-        """Authentication (identity) token, `key_id` when an API key was given for it. Returns the token and its expiry."""
-        claims = self._base_claims(user, self.config.user_token_ttl_hours * 3600, key_id)
+    def user_token(self, user: User, key_id: str = "", token_id: str = "", check: bool = False) -> tuple[str, int]:
+        """Authentication (identity) token, `key_id` when an API key was given for it. Returns the token and its expiry.
+        `check`: made to check the service (`probe.py`); nobody signed in, so it is kept out of the list of sign-ins."""
+        claims = self._base_claims(user, self.config.user_token_ttl_hours * 3600, key_id, token_id)
+        if check:
+            claims["check"] = True
         return self._sign(claims), claims["exp"]
 
-    def access_token(self, user: User, resources: list[dict], key_id: str = "") -> tuple[str, int]:
+    def access_token(self, user: User, resources: list[dict], key_id: str = "", sign_in: str = "") -> tuple[str, int]:
         """Authorization token scoped to repositories, carried in the `resources` claim. Clients also
-        ask for the names of people with it, so it ends like the sign-in it was made for."""
+        ask for the names of people with it, so it ends like the sign-in it was made for: `sign_in`, the
+        ID of its user token."""
         claims = self._base_claims(user, self.config.access_token_ttl_minutes * 60, key_id)
         claims["resources"] = resources
+        if sign_in:
+            claims["sign_in"] = sign_in
         return self._sign(claims), claims["exp"]
 
     def verify(self, token: str) -> dict:

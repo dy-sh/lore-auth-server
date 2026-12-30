@@ -100,6 +100,10 @@ Content-Type: application/json
 | `email` | Users carry `email` for administrators, which `POST /users` and `PATCH /users/{name}` set (`""` removes it). |
 | `visibility` | `PUT /repositories/{id}/visibility`; the discovery document has `guests`, `GET /me` has `guest`, see [Open repositories](#open-repositories). |
 | `sign-out` | `POST /users/{name}/sign-out`; a new password, blocking, deleting and revoking keys end the sign-ins they concern. |
+| `password-change-required` | `POST /users` and `PUT /users/{name}/password` take `mustChange`, users carry `mustChangePassword`, see [Issued passwords](#issued-passwords). |
+| `sign-ins` | `GET /users/{name}/sign-ins`, `DELETE /users/{name}/sign-ins/{id}`; users carry `lastSignInAt` for administrators, see [Sign-ins](#sign-ins). |
+| `repository-creator` | `PUT /repositories/{id}/creator`; `GET /rules?repository=…` answers `creator`, `can.transfer` and `can.administer`, see [Giving a repository to another person](#put-repositoriesidcreator). |
+| `blocked-grants` | Grants say whether the person is `disabled`, see [Grants](#grants). |
 | `password-change` | `PUT /me/password`: every user changes their own password. |
 | `admin-visibility` | Users carry `visibleToUsers`, which `PATCH /users/{name}` changes, see [Users](#users). |
 
@@ -119,7 +123,7 @@ This is the `user_token` from `UrcAuthApi` (`GetAuthSession`, `ExchangeAPIKeyFor
 |---|---|---|---|
 | `401` | `unauthenticated` | No token, a malformed, forged, foreign or expired token, a repository access token, a user that no longer exists, or a sign-in that was ended. The response has a `WWW-Authenticate: Bearer` header. | Ask the user to sign in again. |
 | `403` | `user_disabled` | The account is disabled. | Tell the user; signing in again won't help. |
-| `403` | `forbidden` | The user isn't an administrator. Every endpoint requires administrator rights, except `GET /me`, `GET /servers`, `GET /rules`, `GET /users` and sharing a repository the user created (see [Sharing your own repository](#sharing-your-own-repository)). | Hide the administration features. |
+| `403` | `forbidden` | The user isn't an administrator. Every endpoint requires administrator rights, except `GET /me`, `GET /servers`, `GET /rules`, `GET /users`, the caller's own sign-ins and sharing a repository the user created (see [Sharing your own repository](#sharing-your-own-repository)). | Hide the administration features. |
 | `429` | `too_many_requests` | Too many failed attempts from this address. The `Retry-After` header gives the wait in seconds. | Wait, then retry. |
 
 The server checks the user's current state on every request. Revoked administrator rights, a disabled account or a deleted user take effect at once, even for tokens issued earlier.
@@ -195,6 +199,8 @@ HTTP/1.1 204 No Content
 
 The old password stops working at once. Servers SHOULD end the user's other sign-ins with it and keep the one whose token came with the request; those that announce `sign-out` do.
 
+It also settles an [issued password](#issued-passwords); the new one has to differ from it.
+
 Errors: `403 wrong_password` when `currentPassword` is wrong, `400 invalid_request` for a new password the server doesn't accept, `429 too_many_requests` after repeated wrong passwords for the account (wait for `Retry-After` seconds). Requires the `password-change` feature.
 
 ### Users
@@ -208,6 +214,24 @@ A user object:
 `disabled` users can't sign in, exchange tokens or use this API. Their grants and API keys are kept.
 
 `visibleToUsers` (with the `admin-visibility` feature) lists an administrator to every user, so that anyone can share a repository with them. It has no effect on users who aren't administrators: everyone sees them anyway.
+
+Administrators also see:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `email` | string | Where password links are sent, may be empty (feature `email`). |
+| `mustChangePassword` | boolean | An administrator chose the password in use and its owner hasn't replaced it yet (feature `password-change-required`). |
+| `lastSignInAt` | string or `null` | When the user last signed in, with a password or a key; `null` when that isn't known (feature `sign-ins`). |
+
+#### Issued passwords
+
+A password an administrator sets is known to two people. With the `password-change-required` feature its owner has to choose another one when they first sign in with it. They are never signed in with the issued password itself, and never locked out:
+
+- the sign-in page asks for the new password right after the issued one, so every client that opens the browser works, whatever its version;
+- an app with its own form gets `password_change_required` and sends both passwords, see [app-sign-in.md](app-sign-in.md#an-issued-password); an app that doesn't know this answer opens the browser;
+- API keys go on signing in: a key isn't the password.
+
+A password the person chose themselves (an invitation, a password link, `PUT /me/password`) needs no change. For an account nobody signs in to by hand, send `"mustChange": false`.
 
 #### GET /users
 
@@ -238,6 +262,7 @@ Creates a user.
 | `password` | string | Required. |
 | `displayName` | string | Optional. Defaults to `name`. |
 | `admin` | boolean | Optional. Defaults to `false`. |
+| `mustChange` | boolean | Optional, with the `password-change-required` feature. Defaults to `true`: the password is an [issued](#issued-passwords) one. |
 
 ```http
 POST /api/v1/users
@@ -299,6 +324,8 @@ HTTP/1.1 204 No Content
 
 A server that announces `sign-out` also ends every sign-in of the user: tokens issued so far get `401`.
 
+With the `password-change-required` feature the body may carry `mustChange`. It defaults to `true`, the password is an [issued](#issued-passwords) one, and to `false` for the caller's own account.
+
 Errors: `404 not_found`, `400 invalid_request` for a password the server doesn't accept.
 
 #### POST /users/{name}/sign-out
@@ -306,6 +333,40 @@ Errors: `404 not_found`, `400 invalid_request` for a password the server doesn't
 Ends every sign-in of the user, on all computers and for all API keys: tokens issued so far get `401 unauthenticated`. The password and the keys stay, so whoever has them signs in again. Repository access tokens already issued work until they expire. No body, answers `204`. Requires the `sign-out` feature.
 
 Errors: `404 not_found` for an unknown user.
+
+#### Sign-ins
+
+Each user token is a sign-in: a person on one computer, or a machine with a key. Administrators see and end everybody's, other users their own; another name is `403 forbidden`, whether there is such a user or not. Requires the `sign-ins` feature.
+
+##### GET /users/{name}/sign-ins
+
+```http
+HTTP/1.1 200 OK
+
+{
+  "lastSignInAt": "2026-12-30T08:15:00Z",
+  "total": 2,
+  "signIns": [
+    {"id": "5f0c…", "method": "password", "keyLabel": null, "signedInAt": "2026-12-30T08:15:00Z", "expiresAt": "2027-01-29T08:15:00Z", "current": true},
+    {"id": "91ab…", "method": "key", "keyLabel": "build server", "signedInAt": "2026-12-29T22:00:00Z", "expiresAt": "2027-01-28T22:00:00Z", "current": false}
+  ]
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `lastSignInAt` | the latest sign-in, also one that has ended since; `null` when not known |
+| `total` | how many sign-ins still work; a server MAY list only the latest ones |
+| `id` | names the sign-in; it isn't secret and can't be used to sign in |
+| `method` | `password`, `key`, or `null` when the server doesn't know |
+| `keyLabel` | the label of the key, may be empty; `null` for other methods |
+| `current` | the request came with this sign-in |
+
+Only sign-ins that still work are listed: not expired, not ended, their key not revoked. The server keeps no addresses and no names of computers. A sign-in made before the server had this feature appears the first time it is used.
+
+##### DELETE /users/{name}/sign-ins/{id}
+
+Ends one sign-in; the others go on. Its token gets `401 unauthenticated`. A repository access token already issued works until it expires. Whoever has the password or the key can sign in again. Answers `204`; `404 not_found` for a sign-in this user doesn't have.
 
 #### DELETE /users/{name}
 
@@ -336,6 +397,7 @@ A grant gives one user access to one repository, or to every repository with `*`
 | `repositoryName` | string or `null` | The repository's name if the server knows it; `null` for `*` and for unknown repositories. |
 | `access` | string | `read` (clone and get changes) or `write` (also push, branches, locks). Only with the `grant-access` feature. |
 | `pushProtected` | boolean | The user may also push to protected branches; always `false` for `read`. Only with the `grant-access` feature. |
+| `disabled` | boolean | The account is disabled: the grant is kept and works again once the account is allowed to sign in. Only with the `blocked-grants` feature, and only for administrators and the repository's creator (as the rule `repositoryShare` lets them); others don't get the field. |
 
 Grants are only the explicit ones. Access the server gives in other ways, for example to administrators or to the user who created a repository, isn't listed.
 
@@ -435,7 +497,30 @@ HTTP/1.1 200 OK
 |---|---|---|
 | `id` | string | Repository ID. |
 | `name` | string | Repository name. |
-| `creator` | string or `null` | User who created it, or `null` if unknown. |
+| `creator` | string or `null` | User who created it or was given it, or `null` if unknown. |
+
+#### PUT /repositories/{id}/creator
+
+Gives the repository to another person: they become its creator, with everything that comes with it. For administrators, also when there is no creator, and for the creator while both rules `repositoryManage` and `repositoryShare` let creators. Requires the `repository-creator` feature.
+
+```http
+PUT /api/v1/repositories/0198f3c2a1b47c55a0e2d4f6b8c9e012/creator
+Content-Type: application/json
+
+{"user": "bob"}
+```
+
+```http
+HTTP/1.1 200 OK
+
+{"repository": "0198f3c2a1b47c55a0e2d4f6b8c9e012", "repositoryName": "my-game", "creator": "bob", "previous": "alice"}
+```
+
+`previous` is `null` when there was none. The previous creator goes on writing: they get a write grant, which the new creator may narrow or take away. They can't take the repository back, and their invitations to it stop working. Giving it to the person who has it already changes nothing.
+
+Errors: `403 forbidden`; `404 not_found` for an unknown repository or user, for users who aren't administrators also a disabled one; `409 conflict` for a disabled user, or when somebody else gave the repository away at the same moment.
+
+The Lore server keeps the name of who first created the repository and shows it in its own lists, so a client takes the creator from this API. For Lore the first creator, while they may write, also stays among those who protect and unprotect branches.
 
 ### API keys
 
@@ -610,7 +695,8 @@ Available to every signed-in user, so that a client doesn't offer what will be r
 {
   "rules": { "repositoryCreate": "everyone", "repositoryShare": "creator", "repositoryManage": "creator" },
   "hidden": ["repositoryManage"],
-  "can": { "create": true, "write": true, "share": true, "unshare": true, "manage": true }
+  "can": { "create": true, "write": true, "share": true, "unshare": true, "manage": true, "transfer": true, "administer": true },
+  "creator": "alice"
 }
 ```
 
@@ -618,7 +704,10 @@ Available to every signed-in user, so that a client doesn't offer what will be r
 |---|---|
 | `rules` | the rules with their values; a hidden rule is there only for administrators |
 | `hidden` | only for administrators: the rules users are not told about |
-| `can` | what the caller may do, whether or not they see the rule: `create` repositories, `invite` new people (with `repository`: to it) and, with `repository`, `write` to it (push, lock, change branches), `share` it (give access), `unshare` it (take access away or narrow it) and `manage` it (rename and delete) |
+| `can` | what the caller may do, whether or not they see the rule: `create` repositories, `invite` new people (with `repository`: to it) and, with `repository`, `write` to it (push, lock, change branches), `share` it (give access), `unshare` it (take access away or narrow it) `manage` it (rename and delete), `transfer` it (give it to another person) and `administer` it (Lore's `owner` right: change the list of files that can't be merged, protect branches, release other people's locks) |
+| `creator` | with `repository`: who created it or was given it, or `null`; not for guests |
+
+`transfer`, `administer` and `creator` come with the feature `repository-creator`. Without `administer` in the answer the server doesn't give creators that right.
 
 `hidden`, `can` and the `repository` parameter come with the feature `rule-visibility`. A client decides by `can` where it is present, and MUST NOT guess the value of a rule it wasn't given.
 
@@ -716,7 +805,7 @@ A one-time link with which the user sets a new password; for administrators. The
 The software behind the API, for its administrators.
 
 ```json
-{ "name": "lore-auth-server", "version": "0.4.1", "updateCommand": "sudo /opt/lore-auth-server/venv/bin/lore-auth-server update" }
+{ "name": "lore-auth-server", "version": "0.5.0", "updateCommand": "sudo /opt/lore-auth-server/venv/bin/lore-auth-server update" }
 ```
 
 `updateCommand` is what an administrator runs on the server to update it, or `null`. A client MAY show it as text to copy. It MUST NOT run it.

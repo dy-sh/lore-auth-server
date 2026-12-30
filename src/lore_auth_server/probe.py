@@ -26,7 +26,7 @@ import grpc
 from .config import Config, load_config
 from .proto import auth_api_pb2 as pb
 from .proto import auth_api_pb2_grpc as pb_grpc
-from .service import Authority
+from .service import OWNER, Authority
 from .store import Store
 from .tokens import TokenIssuer
 
@@ -116,8 +116,11 @@ class Answer:
 
 def _expected(known: Authority) -> dict[str, tuple[bool, dict[str, set[str]]]]:
     """By user: whether they are disabled, and their rights by repository, as the data says."""
+    # The service asked may be a version before 0.5.0, which gave creators everything but `owner`.
+    newer = {OWNER}
     return {
-        u.name: (u.disabled, {rid: set(known.permissions(u, rid) or []) for rid in known.visible_repositories(u)})
+        u.name: (u.disabled, {rid: set(known.permissions(u, rid) or []) - (set() if u.is_admin else newer)
+                              for rid in known.visible_repositories(u)})
         for u in known.store.list_users()[:MAX_USERS]
     }
 
@@ -126,7 +129,7 @@ def _ask(client: Client, known: Authority) -> dict[str, Answer]:
     """What the running service gives everyone."""
     answers = {}
     for user in known.store.list_users()[:MAX_USERS]:
-        metadata = _bearer(known.issuer.user_token(user)[0])
+        metadata = _bearer(known.issuer.user_token(user, check=True)[0])
         try:
             found = client.auth.LookupUserPermissions(
                 pb.LookupUserPermissionsRequest(), metadata=metadata, timeout=CALL_TIMEOUT
@@ -140,7 +143,7 @@ def _ask(client: Client, known: Authority) -> dict[str, Answer]:
         if rights:
             given = client.auth.ExchangeUserTokenForMultiresourceToken(
                 pb.ExchangeUserTokenForMultiresourceTokenRequest(resource_id=list(rights)[:1]),
-                metadata=_bearer(known.issuer.user_token(user)[0]), timeout=CALL_TIMEOUT,
+                metadata=_bearer(known.issuer.user_token(user, check=True)[0]), timeout=CALL_TIMEOUT,
             )
             known.issuer.verify(given.token.user_token)
             break
@@ -231,7 +234,7 @@ def check(config: Config, expect_version: str | None = None, expect_key: str | N
                     return [f"the admin API answered {status}"]
                 admin = next((u for u in store.list_users() if u.is_admin and not u.disabled), None)
                 if expect_version and admin and "server-info" in json.loads(body)["features"]:
-                    status, body = client.web("GET", "/api/v1/server", token=known.issuer.user_token(admin)[0])
+                    status, body = client.web("GET", "/api/v1/server", token=known.issuer.user_token(admin, check=True)[0])
                     running = json.loads(body).get("version")
                     if running != expect_version:
                         return [f"version {running} is running instead of {expect_version}"]

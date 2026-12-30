@@ -141,7 +141,7 @@ class FlowTest(unittest.TestCase):
 
     def test_app_sign_in_without_browser(self):
         with urllib.request.urlopen(f"{self.config.public_web_url}/api/sign-in") as r:
-            self.assertEqual(json.load(r), {"passwordSignIn": True})
+            self.assertEqual(json.load(r), {"passwordSignIn": True, "passwordChange": True})
         started = self.auth.StartAuthSession(pb.StartAuthSessionRequest(client_state="app"))
         status, body = self.app_sign_in(started.session_code, "alice", "wrong-password")
         self.assertEqual((status, body["error"]["code"]), (401, "wrong_credentials"))
@@ -207,7 +207,7 @@ class FlowTest(unittest.TestCase):
         other = user_pb.RepositoryRegisterRequest(id=rid, name="other")
         self.refused(r.RepositoryRegister, other, alice, code.ALREADY_EXISTS)
         listed = {x.id: list(x.permission) for x in r.RepositoryList(user_pb.RepositoryListRequest(), metadata=bearer(alice.user_token))}
-        self.assertEqual(listed[rid], ["read", "write"])
+        self.assertEqual(listed[rid], ["read", "write", "owner"])
         self.assertNotIn(bytes.fromhex("b" * 32), listed)
         self.assertEqual(list(r.RepositoryList(user_pb.RepositoryListRequest(), metadata=bearer(mallory.user_token))), [])
 
