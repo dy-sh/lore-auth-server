@@ -23,8 +23,10 @@ def url(authority: Authority, kind: str, token: str) -> str:
     return f"{authority.config.public_web_url}{PATHS[kind]}{token}"
 
 
-def _host(authority: Authority) -> str:
-    return urlparse(authority.config.public_web_url).hostname or ""
+def _host(authority: Authority, link: Link) -> str:
+    """The server as people know it, with its port: several servers may share a host name."""
+    listed = [link.server] if link.server else [server.url for server in authority.store.list_servers()]
+    return urlparse(listed[0] if len(listed) == 1 else authority.config.public_web_url).netloc
 
 
 def _author(authority: Authority, link: Link) -> str:
@@ -38,7 +40,7 @@ def _project(authority: Authority, link: Link) -> str:
 
 
 def _invitation_line(authority: Authority, link: Link, lang: str) -> str:
-    who, project, host = _author(authority, link), _project(authority, link), _host(authority)
+    who, project, host = _author(authority, link), _project(authority, link), _host(authority, link)
     if who and project:
         return tr(lang, "{who} invites you to the project {project} on {host}.", who=who, project=project, host=host)
     if who:
@@ -55,12 +57,12 @@ def send(authority: Authority, link: Link, address: str, link_url: str, lang: st
         raise mail.MailError("no mail server is configured")
     if link.kind == "invite":
         project = _project(authority, link)
-        subject = tr(lang, "Invitation to {name}", name=project or _host(authority))
+        subject = tr(lang, "Invitation to {name}", name=project or _host(authority, link))
         lines = [_invitation_line(authority, link, lang), tr(lang, "Create your account here:")]
         term = tr(lang, "The link works once, for {days} days.", days=authority.config.invitation_ttl_days)
     else:
-        subject = tr(lang, "New password for {host}", host=_host(authority))
-        lines = [tr(lang, "Set a new password for {name} on {host}:", name=link.user or "", host=_host(authority))]
+        subject = tr(lang, "New password for {host}", host=_host(authority, link))
+        lines = [tr(lang, "Set a new password for {name} on {host}:", name=link.user or "", host=_host(authority, link))]
         term = tr(lang, "The link works once, for {hours} hours. If you did not ask for it, do nothing: the old password stays.",
                   hours=authority.config.password_link_ttl_hours)
     mail.send(config, address, subject, "\n\n".join([*lines, link_url, term]) + "\n")
@@ -126,7 +128,7 @@ class LinkPages:
             fields += field("name", tr(lang, "Your name, as others see it"), given.get("name", link.display_name), 'autocomplete="name" maxlength="128"')
         else:
             title, button = tr(lang, "New password"), tr(lang, "Save password")
-            intro = tr(lang, "For {name} on {host}.", name=link.user or "", host=_host(self.a))
+            intro = tr(lang, "For {name} on {host}.", name=link.user or "", host=_host(self.a, link))
             fields = f'  <input type="hidden" name="username" autocomplete="username" value="{e(link.user or "")}">\n'
         problem = f'  <p class="error">{e(error)}</p>\n' if error else ""
         return f'<h1>{e(title)}</h1>\n<p>{e(intro)}</p>\n<form method="post">\n{fields}{password}  <button type="submit">{e(button)}</button>\n{problem}</form>'
@@ -155,7 +157,7 @@ class LinkPages:
             if name is None:
                 return self._gone(lang)
             log.info("user %s set a new password by a link from %s", name, address)
-            text = tr(lang, "Sign in to {host} as {name} with the new password.", host=_host(self.a), name=name)
+            text = tr(lang, "Sign in to {host} as {name} with the new password.", host=_host(self.a, link), name=name)
             return 200, f"<h1>{html.escape(tr(lang, 'Password changed'))}</h1><p>{html.escape(text)}</p>"
         try:
             if not self.a.store.accept_invitation(token, given["username"], password, given["name"]):

@@ -78,6 +78,26 @@ class LinksTest(Api):
         self.assertIsNone(self.store.get_user("dave"))
         self.assertEqual(self.call("GET", INVITATIONS, self.root)[1]["invitations"], [])
 
+    def test_the_server_is_named_with_its_port(self):
+        """Two services of one host name are told apart: by the Lore server, or by the page itself."""
+        page = urllib.parse.urlparse(self.url).netloc
+        listed = [s.url for s in self.store.list_servers()]
+        for url in listed:
+            self.store.remove_server(url)
+        self.assertRegex(page, r":\d+$")
+        user = self.call("POST", "/api/v1/users/alice/password-link", self.root, {})[1]["url"]
+        self.assertIn(f"For alice on {page}.", self.page(user)[1])
+        self.store.add_server("lore://lore.example.com:41344")
+        self.assertIn("For alice on lore.example.com:41344.", self.page(user)[1])
+        self.assertIn("Для alice на сервере lore.example.com:41344.", self.page(user, lang="ru")[1])
+        # Several: the page cannot tell which one is meant, an invitation says it.
+        self.store.add_server("lore://lore.example.com:41337")
+        self.assertIn(f"For alice on {page}.", self.page(user)[1])
+        invited = self.invite(repository="game", server="lore://lore.example.com:41337")[1]["url"]
+        self.assertIn("to the project game on lore.example.com:41337.", self.page(invited)[1])
+        changed = self.page(user, {"password": "new-password", "again": "new-password"})[1]
+        self.assertIn(f"Sign in to {page} as alice", changed)
+
     def test_one_link_makes_one_account_at_the_same_time(self):
         url = self.invite(repository="game")[1]["url"]
         codes = []

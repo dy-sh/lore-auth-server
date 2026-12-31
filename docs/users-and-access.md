@@ -83,6 +83,8 @@ A link works once, for 7 days (`invitation_ttl_days`). Opening it does not use i
 
 A forgotten password is replaced with a link too: `user password-link`, or from a GUI client. It works once, for 24 hours (`password_link_ttl_hours`), and the old password works until a new one is set.
 
+Pages and letters name the server with its port, as `lore.example.com:41337`: the address the invitation carries, or the one listed with `server add`. When none or several are listed, they name the address of the page itself.
+
 ## Access rules
 
 | Who | Access |
